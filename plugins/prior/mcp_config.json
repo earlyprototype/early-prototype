@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "prior": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/earlyprototype/prior-mcp.git@e527e83199f18be234b0ac407d2eaa81d5961cbe",
+        "prior-mcp"
+      ]
+    }
+  }
+}
