@@ -1,9 +1,15 @@
-# Prior packaged stdio smoke. Anonymous read access to earlyprototype/prior-mcp
-# was verified on 2026-12-06, so this workflow uses the plain https source URL
-# with no token. If that repository ever becomes private, the uvx step fails to
-# resolve the git source. Restore public read access, or give the runner
-# authenticated git access (a credential helper or an insteadOf URL rewrite
-# holding a token) before re-running this workflow.
+# Prior packaged stdio smoke. earlyprototype/prior-mcp is a private
+# repository, so the live uvx check needs read access to it. The smoke job
+# below is the offline gate and runs on every change: manifest parity plus
+# the native Claude marketplace install. The live-uvx job runs the full
+# packaged stdio check only when the PRIOR_MCP_READ_TOKEN repository secret
+# exists. That secret must hold a token with contents read access to
+# earlyprototype/prior-mcp (a fine grained PAT scoped to that repository
+# works). Without the secret the live job reports skipped, which keeps the
+# run green while showing that live coverage did not run. If the upstream
+# ever becomes public, remove the if condition on live-uvx. The default
+# GITHUB_TOKEN cannot serve here because it reads only the repository
+# running the workflow, not a second private repository.
 name: Prior packaged stdio smoke
 
 on:
@@ -40,8 +46,8 @@ jobs:
           python-version: '3.12'
       - name: Install smoke dependencies
         run: python -m pip install uv "mcp>=1.21.1,<2.0.0"
-      - name: Exercise exact packaged stdio command against isolated fixtures
-        run: python plugins/prior/tests/smoke_mcp.py
+      - name: Check packaged manifests without network or upstream access
+        run: python plugins/prior/tests/smoke_mcp.py --skip-uvx
       - name: Install current Claude CLI on ephemeral runner
         run: npm install -g @anthropic-ai/claude-code@latest
       - name: Validate and install GitHub marketplace plugin in one native Claude CLI command
@@ -86,3 +92,25 @@ jobs:
           }
           console.log(JSON.stringify(plugin, null, 2));
           JS
+
+  live-uvx:
+    if: ${{ secrets.PRIOR_MCP_READ_TOKEN != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install smoke dependencies
+        run: python -m pip install uv "mcp>=1.21.1,<2.0.0"
+      - name: Exercise exact packaged stdio command against isolated fixtures
+        env:
+          PRIOR_MCP_READ_TOKEN: ${{ secrets.PRIOR_MCP_READ_TOKEN }}
+        run: python plugins/prior/tests/smoke_mcp.py

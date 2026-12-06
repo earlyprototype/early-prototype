@@ -6,11 +6,14 @@ and Muse fixture stores. Environment overrides redirect every source root into
 the temporary tree, so real home directories stay untouched. The live check
 needs uvx on PATH plus network access for the first fetch.
 
-Repository access: anonymous read access to earlyprototype/prior-mcp was
-verified on 2026-12-06, so the plain https source URL resolves with no token.
-If the repository ever becomes private, uvx fails to resolve the git source.
-Restore public read access or pre-authenticate git (a credential helper or an
-insteadOf URL rewrite holding a token) before running the live check.
+Repository access: earlyprototype/prior-mcp is private, so resolving the
+pinned git source needs read access. Local runs use ambient git credentials
+that need no prompt, such as cached helper credentials. Any setup can set
+PRIOR_MCP_READ_TOKEN to a token with read access to that repository; the
+test passes it to git only through a scoped insteadOf rewrite, never on a
+command line, and never prints it. CI live runs always use that variable.
+CI also runs a manifest-only gate with --skip-uvx on every change, so a
+missing token skips the live job instead of silently testing nothing.
 
 Usage:
   python plugins/prior/tests/smoke_mcp.py
@@ -24,6 +27,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 from contextlib import asynccontextmanager, closing
 from datetime import timedelta
@@ -47,6 +51,110 @@ SECRET_ASSIGN = f'SERVICE_API_KEY="{SECRET_VALUE}"'
 MASK = "[REDACTED]"
 WORKSPACE_URI = "file:///work/smoke"
 SEEN_TEXTS = []
+UPSTREAM_URL = "https://github.com/earlyprototype/prior-mcp.git"
+TOKEN_ENV_VAR = "PRIOR_MCP_READ_TOKEN"
+
+
+def read_token():
+    return os.environ.get(TOKEN_ENV_VAR, "").strip()
+
+
+def git_auth_env(base):
+    """Extra child env that authenticates github https fetches with the token.
+
+    The rewrite is scoped to github https URLs. It keeps the launched uvx
+    argv byte identical to the manifest while git resolves the private
+    upstream. Empty when no token is set, so local runs keep ambient auth.
+    """
+    token = read_token()
+    if not token:
+        return {}
+    try:
+        count = int(base.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        count = 0
+    return {
+        "GIT_CONFIG_COUNT": str(count + 1),
+        f"GIT_CONFIG_KEY_{count}":
+            "url.https://x-access-token:%s@github.com/.insteadOf" % token,
+        f"GIT_CONFIG_VALUE_{count}": "https://github.com/",
+    }
+
+
+def redact(text):
+    token = read_token()
+    if token and text:
+        return text.replace(token, MASK)
+    return text
+
+
+def check_upstream_reachable(env):
+    """Fail clearly when the pinned upstream is unreadable.
+
+    This runs before MCP startup under the same environment the server
+    child will use, so a private repository without usable credentials
+    reports its cause instead of hanging on a prompt or surfacing as a
+    bare connection failure from the client.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", UPSTREAM_URL, "HEAD"],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(
+            "ERROR: cannot reach %s (%s). The live check needs network "
+            "access and read access to the private upstream. Use cached "
+            "helper credentials or set %s." % (
+                UPSTREAM_URL, exc, TOKEN_ENV_VAR))
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        detail = redact((proc.stderr or "").strip() or "empty response")
+        raise SystemExit(
+            "ERROR: cannot read the private upstream %s (git ls-remote "
+            "exit %s: %s). The server child runs with no prompts, so use "
+            "cached helper credentials or set %s to a token with read "
+            "access to that repository." % (
+                UPSTREAM_URL, proc.returncode, detail, TOKEN_ENV_VAR))
+    print("PASS upstream is readable", flush=True)
+
+
+def child_env(roots):
+    """Environment for the server child and the reachability preflight.
+
+    Every source root points into the temporary tree. Git prompts stay
+    disabled so missing credentials fail fast with a clear message; the
+    token rewrite below is the only credential added.
+    """
+    home, config, data, appdata, claude, codex, anti, muse, process_cwd, uv_cache = roots
+    env = dict(os.environ)
+    for key in list(env):
+        if key.upper() in {
+            "GITHUB_TOKEN", "GH_TOKEN", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+            "PRIOR_ANTIGRAVITY_DIR", "PRIOR_MUSE_DIR", "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME", "APPDATA", "HOME", "USERPROFILE", "PYTHONPATH",
+            "GIT_ASKPASS", "SSH_ASKPASS", TOKEN_ENV_VAR,
+        }:
+            del env[key]
+    env.update({
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "XDG_CONFIG_HOME": str(config),
+        "XDG_DATA_HOME": str(data),
+        "APPDATA": str(appdata),
+        "CLAUDE_CONFIG_DIR": str(claude),
+        "CODEX_HOME": str(codex),
+        "PRIOR_ANTIGRAVITY_DIR": str(anti),
+        "PRIOR_MUSE_DIR": str(muse),
+        "UV_PYTHON": sys.executable,
+        "UV_CACHE_DIR": str(uv_cache / "cache"),
+        "UV_TOOL_DIR": str(uv_cache / "tools"),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+    })
+    # Scoped git auth for the private upstream. The raw token stays out of
+    # the child environment; only the insteadOf rewrite carries it to git.
+    env.update(git_auth_env(env))
+    return env
 
 
 def launch_config():
@@ -166,29 +274,8 @@ async def connect(server, roots):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    home, config, data, appdata, claude, codex, anti, muse, process_cwd, uv_cache = roots
-    env = dict(os.environ)
-    for key in list(env):
-        if key.upper() in {
-            "GITHUB_TOKEN", "GH_TOKEN", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
-            "PRIOR_ANTIGRAVITY_DIR", "PRIOR_MUSE_DIR", "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME", "APPDATA", "HOME", "USERPROFILE", "PYTHONPATH",
-        }:
-            del env[key]
-    env.update({
-        "HOME": str(home),
-        "USERPROFILE": str(home),
-        "XDG_CONFIG_HOME": str(config),
-        "XDG_DATA_HOME": str(data),
-        "APPDATA": str(appdata),
-        "CLAUDE_CONFIG_DIR": str(claude),
-        "CODEX_HOME": str(codex),
-        "PRIOR_ANTIGRAVITY_DIR": str(anti),
-        "PRIOR_MUSE_DIR": str(muse),
-        "UV_PYTHON": sys.executable,
-        "UV_CACHE_DIR": str(uv_cache / "cache"),
-        "UV_TOOL_DIR": str(uv_cache / "tools"),
-    })
+    process_cwd = roots[8]
+    env = child_env(roots)
     params = StdioServerParameters(
         command=server["command"], args=server["args"], env=env,
         cwd=str(process_cwd),
@@ -220,6 +307,8 @@ async def check_live(server, base):
     uv_cache = base / "uv-cache"
     for directory in (home, config, data, appdata, claude, codex, anti, muse, process_cwd, uv_cache):
         directory.mkdir()
+    roots = (home, config, data, appdata, claude, codex, anti, muse, process_cwd, uv_cache)
+    check_upstream_reachable(child_env(roots))
     if sys.platform == "win32":
         cursor_db = appdata / "Cursor/User/globalStorage/state.vscdb"
     elif sys.platform == "darwin":
@@ -234,7 +323,6 @@ async def check_live(server, base):
                 codex, anti, muse, claude]
     before = snapshot_fixtures(fixtures)
     assert before, "Fixture snapshot is empty"
-    roots = (home, config, data, appdata, claude, codex, anti, muse, process_cwd, uv_cache)
     async with connect(server, roots) as session:
         tools = (await session.list_tools()).tools
         assert {tool.name for tool in tools} == TOOLS, "Unexpected MCP tool surface"
@@ -310,13 +398,12 @@ async def check_live(server, base):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Prior packaged uvx stdio smoke test.")
     parser.add_argument("--skip-uvx", action="store_true",
-                        help="Run manifest checks only; refused when CI is set.")
+                        help="Run manifest checks only. CI uses this for its "
+                             "offline gate; a separate live job runs the full check.")
     args = parser.parse_args(argv)
     server = launch_config()
     print(f"PASS manifest parity for plugin {PLUGIN_VERSION} and pinned source {SOURCE_SHA}", flush=True)
     if args.skip_uvx:
-        if os.environ.get("CI"):
-            parser.exit(2, "ERROR: --skip-uvx is refused on CI; the live uvx check is required.\n")
         print("SKIP live uvx stdio check (--skip-uvx)", flush=True)
         return
     if shutil.which("uvx") is None:

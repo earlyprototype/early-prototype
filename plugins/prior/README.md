@@ -26,6 +26,10 @@ loaders are not claimed to support this Claude-specific manifest.
 - First launch needs network access for source, dependencies, and possibly
   Python. Later launches use caches where available; offline startup is not
   guaranteed.
+- Read access to the private `earlyprototype/prior-mcp` repository through
+  ambient git authentication (a credential helper, cached login, or an
+  `insteadOf` URL rewrite holding a token). Without access, source
+  resolution fails before the server starts.
 - At least one supported session store on the machine. A missing source simply
   contributes no sessions.
 
@@ -222,27 +226,30 @@ The manifest carries no environment variables and no credentials. Prior reads
 the default session locations above; `prior.toml` or the documented
 environment overrides relocate them.
 
-The smoke workflow launches this actual pinned command through native MCP on
-Ubuntu and Windows against isolated temporary Cursor, Codex, Antigravity, and
-Muse fixture directories, with environment overrides keeping real home
-directories untouched. It checks manifest parity, lists sessions from all four
-sources, reads turns, searches messages, verifies planted credentials are
-masked, and verifies fixture bytes are unchanged. Separate native Claude CLI
-steps validate the local marketplace and plugin, install directly from GitHub
-with one `claude plugin install prior --marketplace <source>` command (CLI
+The smoke workflow runs an offline gate on Ubuntu and Windows on every
+change: manifest parity plus native Claude CLI steps that validate the local
+marketplace and plugin, install directly from GitHub with one
+`claude plugin install prior --marketplace <source>` command (CLI
 **2.1.292+**), and inspect the enabled installed-plugin version. PR checks
 select that PR's exact source revision; post-merge main pushes check the
 canonical default-branch marketplace route. Those steps make no model calls
-and supply no API keys or authentication bypass. This test does not establish
-installed-IDE startup on a particular laptop. Check the workflow result for
-runtime evidence; the presence of test code is not a pass.
+and supply no API keys or authentication bypass. A separate live job launches
+the actual pinned command through native MCP on Ubuntu and Windows against
+isolated temporary Cursor, Codex, Antigravity, and Muse fixture directories,
+with environment overrides keeping real home directories untouched. It lists
+sessions from all four sources, reads turns, searches messages, verifies
+planted credentials are masked, and verifies fixture bytes are unchanged.
+This test does not establish installed-IDE startup on a particular laptop.
+Check the workflow result for runtime evidence; the presence of test code is
+not a pass.
 
-Anonymous read access to `earlyprototype/prior-mcp` was verified on 2026-12-06,
-so CI and local installs use the plain `https` source URL with no token. If
-the repository ever becomes private, `uvx` resolution needs authenticated git
-access first (for example a credential helper or an `insteadOf` URL rewrite
-holding a token); the smoke test and workflow fail clearly in that case rather
-than silently testing nothing.
+`earlyprototype/prior-mcp` is private, so the live check needs read access
+to it. Local runs use ambient git authentication as listed under
+[requirements](#requirements). In CI the live job runs only when maintainers
+configure a `PRIOR_MCP_READ_TOKEN` repository secret holding a token with
+read access to that repository; without the secret the job reports skipped
+while the offline gate still runs. The smoke test fails clearly when the
+upstream is unreadable rather than silently testing nothing.
 
 Maintainers must update the source pin deliberately after testing, and bump the
 wrapper's matching manifest/catalog versions when changing its launch. Wrapper
