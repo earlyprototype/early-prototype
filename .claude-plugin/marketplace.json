@@ -108,6 +108,25 @@
         "review-gate",
         "claude-code"
       ]
+    },
+    {
+      "name": "prior",
+      "source": "./plugins/prior",
+      "description": "Claude Code MCP plugin for read-only local session history: list Cursor, Codex, Antigravity, and Muse Code sessions, read turns, and search messages with credential redaction. Separate manual MCP setup documented for Antigravity, Cursor, and Codex.",
+      "version": "0.1.0",
+      "category": "productivity",
+      "keywords": [
+        "prior",
+        "mcp",
+        "sessions",
+        "history",
+        "search",
+        "cursor",
+        "codex",
+        "antigravity",
+        "muse",
+        "claude-code"
+      ]
     }
   ]
 }

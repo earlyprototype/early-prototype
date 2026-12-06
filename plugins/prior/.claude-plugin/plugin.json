@@ -1,0 +1,33 @@
+{
+  "name": "prior",
+  "version": "0.1.0",
+  "description": "MCP reader for local Cursor, Codex, Antigravity, and Muse Code session history — list sessions, read turns, and search messages with credential redaction. Read-only, 3 tools.",
+  "author": {
+    "name": "Thom Conaty",
+    "email": "thomconatydesign@gmail.com"
+  },
+  "homepage": "https://github.com/earlyprototype/prior-mcp",
+  "repository": "https://github.com/earlyprototype/early-prototype",
+  "keywords": [
+    "prior",
+    "mcp",
+    "sessions",
+    "history",
+    "search",
+    "cursor",
+    "codex",
+    "antigravity",
+    "muse",
+    "claude-code"
+  ],
+  "mcpServers": {
+    "prior": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/earlyprototype/prior-mcp.git@e527e83199f18be234b0ac407d2eaa81d5961cbe",
+        "prior-mcp"
+      ]
+    }
+  }
+}

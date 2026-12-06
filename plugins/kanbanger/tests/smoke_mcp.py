@@ -31,7 +31,10 @@ def launch_config():
     catalog = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
     names = [p["name"] for p in catalog["plugins"]]
     assert len(names) == len(set(names)), "Duplicate marketplace plugin name"
-    assert set(names) == {"early-prototype", "peer-board", "dewormer", "papertime", "baton", "drdoc", "graphtime", "kanbanger"}
+    # Forward compatible membership. This suite pins the catalog known when it
+    # was written. Later plugins (prior and beyond) must not break it. Each
+    # newer plugin smoke test owns the exact current set instead.
+    assert {"early-prototype", "peer-board", "dewormer", "papertime", "baton", "drdoc", "graphtime", "kanbanger"} <= set(names)
     entry = next(p for p in catalog["plugins"] if p["name"] == "kanbanger")
     assert entry["version"] == plugin["version"] == "3.0.2"
     assert entry["source"] == "./plugins/kanbanger"

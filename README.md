@@ -2,7 +2,7 @@
 
 A personal **plugin marketplace** for Claude Code and Codex. Each plugin's guide lists its host requirements.
 
-Ships eight plugins:
+Ships nine plugins:
 
 - **`early-prototype`** — the **timeteam** suite: Product/PM/Worker session lifecycle as installable skills, hooks, and an agent.
 - **`peer-board`** — agent-to-agent coordination over GitHub Discussions, so parallel Claude Code sessions on one repo stop duplicating each other's work.
@@ -13,6 +13,7 @@ Ships eight plugins:
 - **`graphtime`** — persistent Project Knowledge Map opt-in for one Codex project, using an existing Knowledge Graph Kit checkout.
 
 - **`kanbanger`** — Claude Code MCP plugin for per-project markdown kanban boards and a REVIEW completion gate; [manual MCP setup for Cursor and Codex](plugins/kanbanger/README.md#manual-mcp-setup) is documented separately.
+- **`prior`**: Claude Code MCP plugin for read-only local session history across Cursor, Codex, Antigravity, and Muse Code. Its [manual MCP setup for Antigravity, Cursor, and Codex](plugins/prior/README.md#manual-mcp-setup) is documented separately.
 
 ## What it gives you (in 30 seconds)
 
@@ -50,6 +51,7 @@ other plugins:
 /plugin install baton@early-prototype
 /plugin install drdoc@early-prototype
 /plugin install kanbanger@early-prototype
+/plugin install prior@early-prototype
 ```
 
 For Graphtime in Codex, run `codex plugin marketplace add earlyprototype/early-prototype`
@@ -104,8 +106,12 @@ early-prototype/                      # marketplace repository
     │   └── skills/drdoc/            # documentation stewardship charter
     ├── graphtime/
     │   └── skills/graphtime/        # project activation instructions and policy
-    └── kanbanger/
+    ├── kanbanger/
+    │   ├── .claude-plugin/plugin.json # Claude Code MCP server launch
+    │   └── README.md               # first use and manual host setup
+    └── prior/
         ├── .claude-plugin/plugin.json # Claude Code MCP server launch
+        ├── mcp_config.json         # Antigravity manual MCP entry
         └── README.md               # first use and manual host setup
 ```
 
@@ -126,6 +132,10 @@ A question worth answering in writing lands as a dated markdown note, not a chat
 **kanbanger**
 - **Claude Code**, **uv/uvx and Git** on the host process's `PATH`; Python 3.10+ must be available or downloadable by uv. First launch fetches pinned source and dependencies. No separate global Kanbanger installation is required; see the [Kanbanger guide](plugins/kanbanger/README.md#requirements).
 - New agreed tasks default to **TODO**. **BACKLOG** is only for explicitly paused or deferred work. Upstream changes require a deliberate tested marketplace-pin update; see [updates](plugins/kanbanger/README.md#update-and-uninstall).
+
+**prior**
+- **Claude Code**, **uv/uvx and Git** on the host process's `PATH`; Python 3.11+ must be available or downloadable by uv. First launch fetches pinned source and dependencies. No separate global Prior installation is required; see the [Prior guide](plugins/prior/README.md#requirements).
+- Reads local Cursor, Codex, Antigravity, and Muse Code session stores. A missing source contributes no sessions.
 
 **graphtime**
 - **Codex, Python 3 and Git**, plus an existing **Knowledge Graph Kit** checkout containing `core/map_activation.py`. The toolkit is not bundled; see the [requirements](plugins/graphtime/README.md#requirements).
