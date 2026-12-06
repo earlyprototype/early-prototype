@@ -371,11 +371,11 @@ def table_of_contents(body):
 # the page
 
 LIGHT_VARS = r"""
-  --bg:#FFFFFF; --surface:#FFFFFF; --ink:#171A21; --ink-2:#525A6B; --rule:#D8DCE4; --rule-2:#E9ECF2;
-  --accent:#1F4FD8; --accent-soft:#E6ECFB;
-  --est:#146C5B; --est-bg:#E1F1EB; --inf:#8A5300; --inf-bg:#F6ECD9; --spec:#5C43A8; --spec-bg:#ECE7F8;
+  --bg:#FCFCFA; --surface:#FFFFFF; --ink:#171A21; --ink-2:#525A6B; --rule:#D8DCE4; --rule-2:#E9ECF2;
+  --accent:#0F3D91; --accent-soft:#E6EEF8;
+  --est:#146C5B; --est-bg:#E1F1EB; --inf:#1D4ED8; --inf-bg:#E8F0FE; --spec:#5C43A8; --spec-bg:#ECE7F8;
   --rec:#8F3A5B; --rec-bg:#F7E4EC;
-  --fig-1:#1F4FD8; --fig-2:#CBD3E2; --fig-3:#D9A441;
+  --fig-1:#1F4FD8; --fig-2:#CBD3E2; --fig-3:#0E7490;
   --code-bg:#EEF1F6;
   color-scheme:light;
 """

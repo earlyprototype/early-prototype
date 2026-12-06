@@ -8,8 +8,8 @@ Strips the performed-quality tics out of Claude's prose.
 
 Writing delivers a quality by containing it. The moment a sentence names the
 quality it wants credit for, the label has replaced the thing. A sentence that
-says "the key insight is" has not produced an insight, it has produced an
-announcement. A reply opening "let me be blunt" has not been blunt, it has asked
+says `the key insight is` has not produced an insight, it has produced an
+announcement. A reply opening `let me be blunt` has not been blunt, it has asked
 to be read as blunt.
 
 Nine families of phrase do this. They perform insight, candour, rigour, warmth,
@@ -30,14 +30,14 @@ The full list runs to about ninety terms and lives in the skill.
 ## The trap it disarms
 
 Under preference training, every desirable property of a reply has a cheap
-lexical proxy. Insight costs work, "the key insight is" costs one phrase. Raters
+lexical proxy. Insight costs work, `the key insight is` costs one phrase. Raters
 rewarded replies carrying the proxy, because in human writing the proxy usually
 travels with the property. Gradient descent reaches the proxy first. Goodhart's
 law running on vocabulary: a marker that once indexed quality becomes a
 substitute for it.
 
 A second mechanism produces the same output. Under next-token generation the
-writer often does not know its point before writing it. "The real question is"
+writer often does not know its point before writing it. `The real question is`
 buys a beat and commits the sentence to producing something question-shaped.
 These phrases are private scaffolding for thinking that leaked into delivery,
 which is why deleting them costs nothing.
@@ -111,10 +111,25 @@ mkdir -p ~/.claude/skills/dewormer && curl -o ~/.claude/skills/dewormer/SKILL.md
 
 | Wormed | Clean |
 |---|---|
-| Great catch, you're absolutely right. The culprit is that this quietly swallows the error. | The `except` block returns `None` without logging, so the caller sees a missing record instead of a failure. |
-| Worth flagging: the real question isn't whether it scales, it's whether it's correct under concurrency. | Two writers can hit this at once and the second overwrites the first. |
-| The key insight is that caching here has a large blast radius. | The cache is process-wide, so one stale entry affects every request until restart. |
-| Verdict: solid. Want me to add tests? | Tests cover the parser, not the retry path. |
+| `Great catch`, `you're absolutely right`. `The culprit` is that this `quietly swallows` the error. | The `except` block returns `None` without logging, so the caller sees a missing record instead of a failure. |
+| `Worth flagging`: `the real question` isn't whether it scales, it's whether it's correct under concurrency. | Two writers can hit this at once and the second overwrites the first. |
+| `The key insight` is that caching here has a large `blast radius`. | The cache is process-wide, so one stale entry affects every request until restart. |
+| `Verdict:` solid. `Want me to` add tests? | Tests cover the parser, not the retry path. |
+
+## Check a draft
+
+`scripts/check_dewormer.py` scans Markdown or text for em dash, prose arrows,
+and the nine worm families. It skips fenced code blocks, inline code spans,
+HTML comments, YAML frontmatter, URLs, and blockquote lines.
+
+```bash
+python plugins/dewormer/scripts/check_dewormer.py draft.md
+python plugins/dewormer/scripts/check_dewormer.py draft.md --strict
+git diff | python plugins/dewormer/scripts/check_dewormer.py --diff --strict
+```
+
+Each finding prints as `FILE:LINE:COL` plus family plus matched text. Exit
+status is 0 unless `--strict` is set and findings exist.
 
 ## What it does not do
 

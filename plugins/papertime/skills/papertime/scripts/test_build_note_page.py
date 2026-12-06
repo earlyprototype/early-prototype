@@ -40,8 +40,13 @@ def test_default_theme_is_fixed_white_light():
 
         page.main([str(note), "--out", str(output)])
         built = output.read_text(encoding="utf-8")
-        assert "<style>:root{\n  --bg:#FFFFFF" in built, built[:500]
+        assert "<style>:root{\n  --bg:#FCFCFA" in built, built[:500]
         assert "@media (prefers-color-scheme: dark)" not in built, built[:1000]
+        assert "#F6ECD9" not in built, built[:1000]
+        assert "#D9A441" not in built, built[:1000]
+        assert "#8A5300" not in built, built[:1000]
+        assert "--inf:#1D4ED8" in built, built[:1000]
+        assert "--inf-bg:#E8F0FE" in built, built[:1000]
 
 
 if __name__ == "__main__":
