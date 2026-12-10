@@ -60,7 +60,7 @@ registered, refresh it with `codex plugin marketplace upgrade early-prototype`.
 See the [Graphtime guide](plugins/graphtime/README.md) for the required toolkit and
 the short personal `$graphtime` invocation.
 
-Kanbanger requires Claude Code for marketplace installation. It supplies 11 MCP tools, invoked through the assistant, and adds no skills or slash commands. See its [guide](plugins/kanbanger/README.md) for first use and separate Cursor/Codex setup.
+Kanbanger requires Claude Code for marketplace installation. It supplies 12 MCP tools, invoked through the assistant, and adds no skills or slash commands. See its [guide](plugins/kanbanger/README.md) for first use and separate Cursor/Codex setup.
 
 After installation, use these commands to run the skills.
 

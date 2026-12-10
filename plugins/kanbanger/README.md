@@ -1,11 +1,16 @@
 # kanbanger
 
 A plain markdown kanban board (`_kanban.md`) shared by humans and agents through
-11 MCP tools: add, move, list and delete tasks; propose, approve and reject review;
-sync, sync status, project setup and doctor. **REVIEW gates DONE**: agents propose
-completion, then call `approve_done` only with the user's explicit approval.
-The server enforces the transition, but does not authenticate a human identity.
-Optional one-way GitHub Projects V2 sync is separate from local board operation.
+12 MCP tools: add, move, list and delete tasks; propose, approve and reject review;
+sync, sync status, draft-to-Issue conversion, project setup and doctor. **REVIEW
+gates DONE**: agents propose completion, then call `approve_done` only with the
+user's explicit approval. Optional `session_id`, `role`, `stage` and `model`
+metadata record task provenance in `.kanban.json`, and the server refuses
+non-reviewer roles or matching worker sessions on `approve_done`, `reject_review`
+and `move_task` into DONE with `unauthorized_worker_approval` (based on supplied
+metadata rather than cryptographic caller authentication). Terminal operators can
+also run `kanbanger approve`, `kanbanger reject` and `kanbanger list`. Optional
+one-way GitHub Projects V2 sync is separate from local board operation.
 
 This marketplace wrapper supports **Claude Code**. Cursor and Codex use the
 [manual MCP routes](#manual-mcp-setup) below; their plugin loaders are not claimed
@@ -121,7 +126,7 @@ Create or update the project's `.cursor/mcp.json`:
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/earlyprototype/kanbanger.git@f3cfc3df9b4b0169c5b214324f8a05b127e1e9ae",
+        "git+https://github.com/earlyprototype/kanbanger.git@68c7e3b2a3cea85d6e1de01b75bc345901616b3b",
         "kanbanger-mcp"
       ],
       "env": {
@@ -146,7 +151,7 @@ paths with the intended workspace; TOML literal strings preserve Windows slashes
 ```toml
 [mcp_servers.kanbanger]
 command = "uvx"
-args = ["--from", "git+https://github.com/earlyprototype/kanbanger.git@f3cfc3df9b4b0169c5b214324f8a05b127e1e9ae", "kanbanger-mcp"]
+args = ["--from", "git+https://github.com/earlyprototype/kanbanger.git@68c7e3b2a3cea85d6e1de01b75bc345901616b3b", "kanbanger-mcp"]
 cwd = 'C:\Users\you\Projects\Project With Spaces'
 
 [mcp_servers.kanbanger.env]
@@ -207,11 +212,11 @@ See the [official Claude plugin commands](https://code.claude.com/docs/en/plugin
 
 ## How it launches and is verified
 
-Wrapper version **3.0.2** pins upstream source version **3.0.0** at
-`f3cfc3df9b4b0169c5b214324f8a05b127e1e9ae`:
+Wrapper version **3.1.0** pins upstream source version **3.0.0** at
+`68c7e3b2a3cea85d6e1de01b75bc345901616b3b`:
 
 ```sh
-uvx --from git+https://github.com/earlyprototype/kanbanger.git@f3cfc3df9b4b0169c5b214324f8a05b127e1e9ae kanbanger-mcp
+uvx --from git+https://github.com/earlyprototype/kanbanger.git@68c7e3b2a3cea85d6e1de01b75bc345901616b3b kanbanger-mcp
 ```
 
 The manifest sets `KANBANGER_WORKSPACE=${CLAUDE_PROJECT_DIR}` and

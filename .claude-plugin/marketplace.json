@@ -98,8 +98,8 @@
     {
       "name": "kanbanger",
       "source": "./plugins/kanbanger",
-      "description": "Claude Code MCP plugin for per-project markdown kanban boards, a REVIEW completion gate, and optional GitHub Projects sync. Separate manual MCP setup documented for Cursor and Codex.",
-      "version": "3.0.2",
+      "description": "Claude Code MCP plugin for per-project markdown kanban boards, a REVIEW completion gate with optional session provenance and worker self-approval refusal, and optional GitHub Projects sync. Separate manual MCP setup documented for Cursor and Codex.",
+      "version": "3.1.0",
       "category": "productivity",
       "keywords": [
         "kanban",

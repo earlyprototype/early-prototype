@@ -20,10 +20,10 @@ from mcp.client.stdio import stdio_client
 ROOT = Path(__file__).resolve().parents[3]
 TOOLS = {
     "add_task", "move_task", "delete_task", "list_tasks", "sync_to_github",
-    "get_sync_status", "propose_done", "approve_done", "reject_review",
-    "setup_project", "doctor",
+    "convert_task_to_issue", "get_sync_status", "propose_done", "approve_done",
+    "reject_review", "setup_project", "doctor",
 }
-SOURCE_SHA = "f3cfc3df9b4b0169c5b214324f8a05b127e1e9ae"
+SOURCE_SHA = "68c7e3b2a3cea85d6e1de01b75bc345901616b3b"
 
 
 def launch_config():
@@ -36,7 +36,7 @@ def launch_config():
     # newer plugin smoke test owns the exact current set instead.
     assert {"early-prototype", "peer-board", "dewormer", "papertime", "baton", "drdoc", "graphtime", "kanbanger"} <= set(names)
     entry = next(p for p in catalog["plugins"] if p["name"] == "kanbanger")
-    assert entry["version"] == plugin["version"] == "3.0.2"
+    assert entry["version"] == plugin["version"] == "3.1.0"
     assert entry["source"] == "./plugins/kanbanger"
     server = plugin["mcpServers"]["kanbanger"]
     assert server["command"] == "uvx"
@@ -183,15 +183,55 @@ async def check_lifecycle(server, project, process_cwd):
     print("PASS lifecycle/REVIEW gate/doctor/local-only state", flush=True)
 
 
+async def check_provenance_gate(server, project, process_cwd):
+    title = "Packaged provenance task"
+    async with connect(server, project, process_cwd) as session:
+        await call(session, "setup_project")
+        added = await call(session, "add_task", {
+            "title": title,
+            "column": "DOING",
+            "description": "packaged check",
+            "session_id": "worker-smoke-1",
+            "role": "worker",
+            "stage": "S1",
+        })
+        assert added == f"Successfully added task '{title}' to DOING", added
+        proposed = await call(session, "propose_done", {
+            "title": title,
+            "session_id": "worker-smoke-1",
+            "role": "worker",
+        })
+        assert proposed["success"] is True
+        await call(session, "approve_done", {
+            "title": title,
+            "session_id": "worker-smoke-1",
+        }, expected_error="unauthorized_worker_approval")
+        # TEST-ONLY simulated reviewer approval, never authorization for real user work.
+        approved = await call(session, "approve_done", {
+            "title": title,
+            "session_id": "pm-smoke-1",
+            "role": "pm",
+        })
+        assert approved["success"] is True
+        done = (await call(session, "list_tasks", {"column": "DONE", "verbose": True}))["DONE"]
+        assert len(done) == 1
+        assert done[0]["title"] == title
+        assert done[0]["assigned_session"] == "worker-smoke-1"
+        assert done[0]["proposed_by"]["session_id"] == "worker-smoke-1"
+        assert done[0]["approved_by"]["session_id"] == "pm-smoke-1"
+    print("PASS provenance/worker self-approval refusal/verbose listing", flush=True)
+
+
 async def main():
     server = launch_config()
     async with asyncio.timeout(600):
         with TemporaryDirectory(prefix="kanbanger-packaged-") as temp:
             base = Path(temp).resolve()
-            a, b, c, process_cwd = [base / name for name in (
-                "project-a", "project with spaces", "malformed-project", "server-cwd",
+            a, b, c, d, process_cwd = [base / name for name in (
+                "project-a", "project with spaces", "malformed-project",
+                "provenance-project", "server-cwd",
             )]
-            for directory in (a, b, c, process_cwd):
+            for directory in (a, b, c, d, process_cwd):
                 directory.mkdir()
             valid = b'{\r\n  "mcpServers": {"other": {"command": "other-server"}}\r\n}\r\n'
             malformed = b"user-owned malformed config\r\n"
@@ -203,6 +243,7 @@ async def main():
                 keys.append(await check_setup(server, project, process_cwd, original))
             assert len(set(keys)) == 3, "Distinct projects share a board identity"
             await check_lifecycle(server, a, process_cwd)
+            await check_provenance_gate(server, d, process_cwd)
             async with connect(server, b, process_cwd) as session:
                 added = await call(session, "add_task", {"title": "Packaged B task"})
                 assert added == "Successfully added task 'Packaged B task' to TODO", added
