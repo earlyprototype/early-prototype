@@ -1,0 +1,20 @@
+{
+  "name": "termtime",
+  "version": "1.2.0",
+  "description": "Track, snapshot, and reload parallel Antigravity CLI (agy) sessions inside Cursor integrated terminals with crash-recovery auto profiles, resumed-tab detection, and a local browser launcher.",
+  "author": {
+    "name": "Thom Conaty"
+  },
+  "homepage": "https://github.com/earlyprototype/early-prototype/tree/main/plugins/termtime",
+  "repository": "https://github.com/earlyprototype/early-prototype",
+  "license": "MIT",
+  "keywords": [
+    "termtime",
+    "agy",
+    "antigravity",
+    "cursor",
+    "terminals",
+    "sessions",
+    "crash-recovery"
+  ]
+}

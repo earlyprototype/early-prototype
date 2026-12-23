@@ -6,3 +6,6 @@
 # Python bytecode (build artefacts, never shipped in a plugin)
 __pycache__/
 *.pyc
+
+# Built Cursor/VS Code extension packages (generated locally by build_vsix.py / install.py)
+*.vsix

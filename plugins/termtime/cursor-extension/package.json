@@ -1,0 +1,62 @@
+{
+  "name": "agy-session-bridge",
+  "displayName": "AGY Session Bridge (Termtime)",
+  "description": "Track and reload parallel Antigravity CLI (agy) sessions inside Cursor integrated terminals.",
+  "version": "1.2.0",
+  "publisher": "earlyprototype",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/earlyprototype/early-prototype"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "agySessions.menu",
+        "title": "AGY Sessions: Open Menu"
+      },
+      {
+        "command": "agySessions.reloadLast",
+        "title": "AGY Sessions: Reload Previous Session (All)"
+      },
+      {
+        "command": "agySessions.reloadAutoLatest",
+        "title": "AGY Sessions: Reload Last Known Good (auto-latest)"
+      },
+      {
+        "command": "agySessions.showBrief",
+        "title": "AGY Sessions: Show Crash Brief"
+      },
+      {
+        "command": "agySessions.pickAndReload",
+        "title": "AGY Sessions: Pick Sessions to Reload..."
+      },
+      {
+        "command": "agySessions.loadSet",
+        "title": "AGY Sessions: Load Saved Set..."
+      },
+      {
+        "command": "agySessions.snapshot",
+        "title": "AGY Sessions: Snapshot Current Open Sessions"
+      },
+      {
+        "command": "agySessions.saveSet",
+        "title": "AGY Sessions: Save Open Sessions as Named Set..."
+      },
+      {
+        "command": "agySessions.openUi",
+        "title": "AGY Sessions: Open Browser Launcher"
+      }
+    ]
+  }
+}
