@@ -42,6 +42,13 @@ def default_plugin_dir() -> Path:
     return HOME / ".gemini" / "config" / "plugins" / "termtime"
 
 
+def default_state_dir() -> Path:
+    return Path(
+        os.environ.get("AGY_SESSIONS_STATE_DIR")
+        or str(HOME / ".gemini" / "agy-sessions")
+    )
+
+
 def default_bin_dir() -> Path:
     if os.name == "nt":
         agy_bin = HOME / "AppData" / "Local" / "agy" / "bin"
@@ -71,8 +78,33 @@ def find_cursor_cli() -> str | None:
     return None
 
 
+def resolve_effective_plugin_dir(
+    requested_plugin_dir: Path | None, skip_plugin: bool
+) -> Path:
+    if requested_plugin_dir is not None:
+        return requested_plugin_dir.expanduser().resolve()
+    default_dir = default_plugin_dir().resolve()
+    if skip_plugin and not (default_dir / "scripts" / "agy_sessions.py").is_file():
+        return PLUGIN_SOURCE.resolve()
+    return default_dir
+
+
+def record_plugin_pointer(plugin_dir: Path, dry_run: bool) -> None:
+    script_path = (plugin_dir / "scripts" / "agy_sessions.py").resolve()
+    pointer_file = default_state_dir() / "plugin_path.txt"
+    if dry_run:
+        print(f"[dry-run] Would write script pointer {pointer_file} -> {script_path}")
+        return
+    try:
+        pointer_file.parent.mkdir(parents=True, exist_ok=True)
+        pointer_file.write_text(str(script_path) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def install_plugin_files(target_dir: Path, dry_run: bool) -> None:
-    if PLUGIN_SOURCE.resolve() == target_dir.resolve():
+    target_dir = target_dir.resolve()
+    if PLUGIN_SOURCE.resolve() == target_dir:
         print(f"[plugin] Already running from {target_dir}; skipping copy.")
         return
     if dry_run:
@@ -138,29 +170,33 @@ def install_cursor_extension(plugin_dir: Path, dry_run: bool) -> bool:
 
 
 def install_shims(plugin_dir: Path, bin_dir: Path, dry_run: bool) -> None:
-    script_path = plugin_dir / "scripts" / "agy_sessions.py"
+    script_path = (plugin_dir / "scripts" / "agy_sessions.py").resolve()
+    bin_dir = bin_dir.expanduser().resolve()
     names = ("termtime", "agy-sessions")
     if dry_run:
         suffix = ".cmd" if os.name == "nt" else ""
         targets = ", ".join(str(bin_dir / f"{n}{suffix}") for n in names)
-        print(f"[dry-run] Would write CLI shims: {targets}")
+        print(f"[dry-run] Would write CLI shims: {targets} -> {script_path}")
         return
     bin_dir.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
+        # Avoid parenthesized blocks around %ERRORLEVEL% so cmd.exe evaluates
+        # Python's real exit status after execution.
         body = (
             "@echo off\r\n"
             "setlocal\r\n"
             "set PYTHONUTF8=1\r\n"
             f'set "TERMTIME_SCRIPT={script_path}"\r\n'
-            'if defined TERMTIME_PYTHON (\r\n'
-            '  "%TERMTIME_PYTHON%" "%TERMTIME_SCRIPT%" %*\r\n'
-            "  exit /b %ERRORLEVEL%\r\n"
-            ")\r\n"
-            "where python >nul 2>nul && (\r\n"
-            '  python "%TERMTIME_SCRIPT%" %*\r\n'
-            "  exit /b %ERRORLEVEL%\r\n"
-            ")\r\n"
+            'if defined TERMTIME_PYTHON goto run_env\r\n'
+            "where python >nul 2>nul\r\n"
+            "if not errorlevel 1 goto run_python\r\n"
             'py -3 "%TERMTIME_SCRIPT%" %*\r\n'
+            "exit /b %ERRORLEVEL%\r\n"
+            ":run_env\r\n"
+            '"%TERMTIME_PYTHON%" "%TERMTIME_SCRIPT%" %*\r\n'
+            "exit /b %ERRORLEVEL%\r\n"
+            ":run_python\r\n"
+            'python "%TERMTIME_SCRIPT%" %*\r\n'
             "exit /b %ERRORLEVEL%\r\n"
         )
         for name in names:
@@ -194,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="termtime-install",
         description="Install the Termtime AGY plugin, Cursor bridge extension, and CLI shims.",
     )
-    parser.add_argument("--plugin-dir", type=Path, default=default_plugin_dir())
+    parser.add_argument("--plugin-dir", type=Path, default=None)
     parser.add_argument("--bin-dir", type=Path, default=default_bin_dir())
     parser.add_argument("--skip-plugin", action="store_true")
     parser.add_argument("--skip-cursor", action="store_true")
@@ -202,13 +238,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
+    plugin_dir = resolve_effective_plugin_dir(args.plugin_dir, args.skip_plugin)
+    ok = True
     if not args.skip_plugin:
-        install_plugin_files(args.plugin_dir, dry_run=args.dry_run)
+        install_plugin_files(plugin_dir, dry_run=args.dry_run)
+    record_plugin_pointer(plugin_dir, dry_run=args.dry_run)
     if not args.skip_cursor:
-        install_cursor_extension(args.plugin_dir, dry_run=args.dry_run)
+        ok = install_cursor_extension(plugin_dir, dry_run=args.dry_run) and ok
     if not args.skip_shim:
-        install_shims(args.plugin_dir, args.bin_dir, dry_run=args.dry_run)
-    return 0
+        install_shims(plugin_dir, args.bin_dir, dry_run=args.dry_run)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

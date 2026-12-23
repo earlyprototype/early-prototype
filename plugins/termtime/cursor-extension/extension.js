@@ -9,17 +9,27 @@ const http = require('http');
 const { execFile, execFileSync, spawn } = require('child_process');
 
 const HOME = os.homedir();
-const STATE_DIR = path.join(HOME, '.gemini', 'agy-sessions');
+const STATE_DIR = (process.env.AGY_SESSIONS_STATE_DIR || '').trim()
+  || path.join(HOME, '.gemini', 'agy-sessions');
 const UI_STATE_FILE = path.join(STATE_DIR, 'ui_server.json');
 const BRIDGE_DIR = path.join(STATE_DIR, 'bridge');
 const WINDOWS_DIR = path.join(BRIDGE_DIR, 'windows');
 const REQUESTS_DIR = path.join(BRIDGE_DIR, 'requests');
 const RESPONSES_DIR = path.join(BRIDGE_DIR, 'responses');
+const PLUGIN_POINTER_FILE = path.join(STATE_DIR, 'plugin_path.txt');
 
 function resolveScriptPath() {
   const candidates = [];
   if (process.env.TERMTIME_SCRIPT) {
     candidates.push(process.env.TERMTIME_SCRIPT);
+  }
+  try {
+    if (fs.existsSync(PLUGIN_POINTER_FILE)) {
+      const pointed = fs.readFileSync(PLUGIN_POINTER_FILE, 'utf8').trim();
+      if (pointed) candidates.push(pointed);
+    }
+  } catch (_) {
+    // ignore pointer read errors
   }
   candidates.push(
     path.join(HOME, '.gemini', 'config', 'plugins', 'termtime', 'scripts', 'agy_sessions.py'),
@@ -105,11 +115,11 @@ function runCli(args, timeoutMs = 20000) {
         windowsHide: true,
       },
       (err, stdout, stderr) => {
-        if (err && !stdout) {
-          reject(new Error(stderr || err.message));
+        if (err) {
+          reject(new Error((stderr || stdout || err.message || 'CLI failed').trim()));
           return;
         }
-        resolve({ stdout: stdout || '', stderr: stderr || '', err });
+        resolve({ stdout: stdout || '', stderr: stderr || '', err: null });
       }
     );
   });
@@ -287,12 +297,16 @@ function activate(context) {
   const STABILITY_MS = 120000;
   let stabilityTimer = null;
 
-  function scheduleStabilitySync() {
+  function scheduleStabilitySync(delayMs = STABILITY_MS) {
     if (disposed) return;
     if (stabilityTimer) clearTimeout(stabilityTimer);
     stabilityTimer = setTimeout(async () => {
       stabilityTimer = null;
-      if (disposed || syncInFlight) return;
+      if (disposed) return;
+      if (syncInFlight) {
+        scheduleStabilitySync(5000);
+        return;
+      }
       syncInFlight = true;
       try {
         await runCli(['sync', '--quiet', '--promote'], 15000);
@@ -301,7 +315,7 @@ function activate(context) {
       } finally {
         syncInFlight = false;
       }
-    }, STABILITY_MS);
+    }, delayMs);
   }
 
   async function launchSessionsInCursor(sessions, opts = {}) {
@@ -311,6 +325,7 @@ function activate(context) {
 
     const opened = [];
     const errors = [];
+    const pendingSends = [];
 
     for (let i = 0; i < sessions.length; i++) {
       const s = sessions[i];
@@ -328,20 +343,21 @@ function activate(context) {
         term.show(preserveFocus || !isLast);
 
         // Wait for shell integration (or fallback) before sending command so PSReadLine never drops keys
-        waitForShellReady(term, 1500).then(() => {
-          try {
-            term.sendText(command, true);
-          } catch (_) {
-            // ignore
-          }
-        });
-
-        opened.push({
-          conversationId: s.conversationId,
-          title: s.title || tabName,
-          tabName,
-          cwd: cwd || '',
-        });
+        pendingSends.push(
+          waitForShellReady(term, 1500)
+            .then(() => {
+              term.sendText(command, true);
+              opened.push({
+                conversationId: s.conversationId,
+                title: s.title || tabName,
+                tabName,
+                cwd: cwd || '',
+              });
+            })
+            .catch(err => {
+              errors.push(`Failed to launch ${s.title || s.conversationId}: ${err.message}`);
+            })
+        );
       } catch (err) {
         errors.push(`Failed to open ${s.title || s.conversationId}: ${err.message}`);
       }
@@ -350,6 +366,8 @@ function activate(context) {
         await sleep(staggerMs);
       }
     }
+
+    await Promise.all(pendingSends);
 
     if (opened.length > 0) {
       vscode.window.setStatusBarMessage(
@@ -492,7 +510,7 @@ function activate(context) {
           title: it.title,
           tabName: it.tabName || it.title,
           cwd: it.cwd,
-          command: `agy --resume "${it.id}"`,
+          command: it.command || `agy --resume "${it.id}"`,
         }));
       await launchSessionsInCursor(toLaunch);
     } catch (err) {
@@ -573,7 +591,7 @@ function activate(context) {
         title: p.item.title,
         tabName: p.item.tabName || p.item.title,
         cwd: p.item.cwd,
-        command: `agy --resume "${p.item.id}"`,
+        command: p.item.command || `agy --resume "${p.item.id}"`,
       }));
       await launchSessionsInCursor(toLaunch);
     } catch (err) {
@@ -608,7 +626,7 @@ function activate(context) {
           title: it.title,
           tabName: it.tabName || it.title,
           cwd: it.cwd,
-          command: `agy --resume "${it.id}"`,
+          command: it.command || `agy --resume "${it.id}"`,
         }));
       if (!toLaunch.length) {
         vscode.window.showInformationMessage(`Set "${pick.setData.name}" is already completely live.`);
@@ -784,6 +802,9 @@ function activate(context) {
   writeHeartbeat();
   processRequestQueue();
   triggerBackgroundSync(3000);
+  if (vscode.window.terminals && vscode.window.terminals.length > 0) {
+    scheduleStabilitySync();
+  }
 }
 
 function deactivate() {

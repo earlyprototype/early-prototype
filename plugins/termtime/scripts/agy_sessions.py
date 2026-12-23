@@ -12,6 +12,8 @@ import argparse
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -180,7 +182,8 @@ def workspace_short_name(path_str: str | None) -> str:
 
 
 def norm_key(path_str: str | None) -> str:
-    return normalize_path(path_str).lower()
+    norm = normalize_path(path_str)
+    return norm.lower() if os.name == "nt" else norm
 
 
 # ---------------------------------------------------------------------------
@@ -706,10 +709,12 @@ class FileLock:
                 except OSError:
                     pass
                 if time.monotonic() >= deadline:
-                    return self
+                    raise TimeoutError(
+                        f"Timed out acquiring state lock {self.lock_path} after {self.timeout}s"
+                    )
                 time.sleep(0.03)
             except OSError:
-                return self
+                raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self.fd is not None:
@@ -840,18 +845,22 @@ def save_state_unlocked(state: dict[str, Any]) -> None:
     payload = json.dumps(state, indent=2, ensure_ascii=False)
     tmp_path = STATE_DIR / f"state.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     tmp_path.write_text(payload, encoding="utf-8")
+    last_err: OSError | None = None
     for attempt in range(8):
         try:
             os.replace(tmp_path, STATE_FILE)
             return
-        except PermissionError:
+        except PermissionError as exc:
+            last_err = exc
             time.sleep(0.04 * (attempt + 1))
-        except OSError:
+        except OSError as exc:
+            last_err = exc
             time.sleep(0.04)
     try:
         tmp_path.unlink(missing_ok=True)
     except OSError:
         pass
+    raise last_err or OSError(f"Failed to replace {STATE_FILE}")
 
 
 def mutate_state(fn) -> dict[str, Any]:
@@ -910,7 +919,7 @@ def query_summaries_db() -> dict[str, dict[str, Any]]:
     if not SUMMARIES_DB.exists():
         return rows_map
     try:
-        uri = f"file:{SUMMARIES_DB.as_posix()}?mode=ro"
+        uri = f"{SUMMARIES_DB.resolve().as_uri()}?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=2.0)
         try:
             cur = con.execute(
@@ -1178,12 +1187,12 @@ def is_terminal_backed(
         apid = int(rec.get("agyPid") or 0)
     except (TypeError, ValueError):
         apid = 0
+    if procs and apid:
+        return apid in procs
     if spid and spid in (shell_to_terminal or {}):
         return True
     if procs:
         if spid and spid in procs:
-            return True
-        if apid and apid in procs:
             return True
     return False
 
@@ -1285,16 +1294,17 @@ def sync_state(
                 convs.pop(cid, None)
                 continue
 
+            existing_ws = list(existing.get("workspacePaths") or [])
             merged = {**existing}
             for src in (db_info, cli_info, api_info):
                 for k, v in src.items():
+                    if k == "workspacePaths":
+                        continue
                     if v not in (None, "", []):
                         merged[k] = v
 
-            # Workspace paths: prefer hook-captured cwd/workspacePaths, else DB workspace_uris
-            ws_paths = dedupe_paths(list(merged.get("workspacePaths") or []))
-            if not ws_paths and db_info.get("workspacePaths"):
-                ws_paths = dedupe_paths(list(db_info["workspacePaths"]))
+            # Workspace paths: preserve hook-captured workspacePaths and merge DB workspace_uris
+            ws_paths = dedupe_paths(existing_ws + list(db_info.get("workspacePaths") or []))
             cwd = normalize_path(merged.get("cwd") or (ws_paths[0] if ws_paths else ""))
             if cwd:
                 ws_paths = dedupe_paths([cwd] + ws_paths)
@@ -1328,14 +1338,22 @@ def sync_state(
                     spid_raw = int(merged.get("shellPid") or 0)
                 except (TypeError, ValueError):
                     spid_raw = 0
-                terminal_live = bool(spid_raw and spid_raw in shell_to_terminal)
-                if terminal_live:
-                    merged["status"] = "active"
-                elif (existing.get("status") == "active"
-                      and is_terminal_backed(merged, shell_to_terminal, procs)):
-                    merged["status"] = "active"
-                else:
+                try:
+                    apid_raw = int(merged.get("agyPid") or 0)
+                except (TypeError, ValueError):
+                    apid_raw = 0
+                agy_exited = bool(apid_raw and procs and apid_raw not in procs)
+                if agy_exited:
                     merged["status"] = "idle"
+                else:
+                    terminal_live = bool(spid_raw and spid_raw in shell_to_terminal)
+                    if terminal_live:
+                        merged["status"] = "active"
+                    elif (existing.get("status") == "active"
+                          and is_terminal_backed(merged, shell_to_terminal, procs)):
+                        merged["status"] = "active"
+                    else:
+                        merged["status"] = "idle"
 
             # Attach live Cursor terminal name if shellPid matches
             try:
@@ -1432,6 +1450,13 @@ def sync_state(
             if len(ws_seen) > 2:
                 ws_label += f" +{len(ws_seen) - 2}"
             cur["label"] = ws_label
+            sessions[cs_id] = cur
+        elif cs_id in sessions:
+            # Empty observation breaks any continuous shrink-grace window
+            cur = dict(sessions[cs_id])
+            cur["liveOpenIds"] = []
+            cur.pop("shrinkCandidateIds", None)
+            cur.pop("shrinkSince", None)
             sessions[cs_id] = cur
 
         if promote:
@@ -1570,11 +1595,15 @@ def build_view(
 
     generic_terms = {"", "agy", "pwsh", "powershell", "cmd", "cursor", "bash", "terminal", "node", "python"}
 
-    def hydrate(cid: str) -> dict[str, Any]:
+    def hydrate(
+        cid: str, frozen_children: dict[str, list[dict[str, Any]]] | None = None
+    ) -> dict[str, Any]:
         c = convs.get(cid) or {"id": cid, "title": f"Session {cid[:8]}", "status": "idle"}
         tname = (c.get("terminalName") or "").strip()
         preferred_tab = make_tab_name(tname) if tname.lower() not in generic_terms else make_tab_name(c.get("title") or f"Session {cid[:8]}")
-        return {
+        live_kids = children_manifest.get(cid) or []
+        kids_src = live_kids if live_kids else ((frozen_children or {}).get(cid) or [])
+        item = {
             "id": cid,
             "shortId": cid[:8],
             "title": c.get("title") or f"Session {cid[:8]}",
@@ -1596,8 +1625,10 @@ def build_view(
             "tags": list(c.get("tags") or []),
             "modelName": c.get("modelName") or "",
             "terminalName": c.get("terminalName") or "",
-            "children": [dict(k) for k in children_manifest.get(cid, [])],
+            "children": [dict(k) for k in kids_src],
         }
+        item["command"] = build_resume_command(item)
+        return item
 
     live_list = [
         hydrate(cid)
@@ -1642,7 +1673,8 @@ def build_view(
     sets_out: list[dict[str, Any]] = []
     for name, sdata in sorted((state.get("savedSets") or {}).items(), key=lambda kv: kv[0].lower()):
         cids = list(sdata.get("conversationIds") or [])
-        items = [hydrate(cid) for cid in cids]
+        frozen_kids = sdata.get("children") if isinstance(sdata.get("children"), dict) else None
+        items = [hydrate(cid, frozen_children=frozen_kids) for cid in cids]
         unloaded = [it for it in items if not it["isLive"] and not it["isSelf"]]
         sets_out.append(
             {
@@ -1691,14 +1723,26 @@ def build_view(
 # Cursor Bridge Dispatch (atomic file-drop IPC)
 # ---------------------------------------------------------------------------
 
+def _quote_shell_arg(val: str) -> str:
+    if os.name != "nt":
+        return shlex.quote(val)
+    # On Windows PowerShell/cmd, avoid variable/backtick expansion when special
+    # characters appear by using single-quoted strings with doubled apostrophes.
+    if any(ch in val for ch in ("$", "`", '"')):
+        return "'" + val.replace("'", "''") + "'"
+    return f'"{val}"'
+
+
 def build_resume_command(item: dict[str, Any]) -> str:
-    cid = item["id"]
-    parts = ["agy", "--resume", f'"{cid}"']
+    cid = str(item["id"]).strip()
+    parts = ["agy", "--resume", _quote_shell_arg(cid)]
     cwd = normalize_path(item.get("cwd"))
     for extra in item.get("workspacePaths") or []:
         norm_extra = normalize_path(extra)
-        if norm_extra and norm_key(norm_extra) != norm_key(cwd) and os.path.isdir(norm_extra):
-            parts.extend(["--add-dir", f'"{norm_extra}"'])
+        if not norm_extra or "\n" in norm_extra or "\r" in norm_extra:
+            continue
+        if norm_key(norm_extra) != norm_key(cwd) and os.path.isdir(norm_extra):
+            parts.extend(["--add-dir", _quote_shell_arg(norm_extra)])
     return " ".join(parts)
 
 
@@ -1903,8 +1947,34 @@ def resolve_conversation_tokens(view: dict[str, Any], tokens: list[str]) -> list
         for it in st.get("items") or []:
             pool[it["id"]] = it
 
-    items = list(pool.values())
     child_ids = set(view.get("childIds") or [])
+    # Include older conversations beyond the 80-entry `recent` slice in view
+    try:
+        persisted = load_state()
+        for cid, c in (persisted.get("conversations") or {}).items():
+            if cid in pool or cid in child_ids or c.get("isSubagent"):
+                continue
+            title = c.get("title") or f"Session {cid[:8]}"
+            item = {
+                "id": cid,
+                "shortId": cid[:8],
+                "title": title,
+                "tabName": make_tab_name(title),
+                "cwd": c.get("cwd") or "",
+                "workspaceName": workspace_short_name(c.get("cwd")),
+                "workspacePaths": list(c.get("workspacePaths") or []),
+                "status": c.get("status") or "idle",
+                "isLive": (c.get("status") == "active"),
+                "isSelf": False,
+                "isChild": False,
+                "children": [],
+            }
+            item["command"] = build_resume_command(item)
+            pool[cid] = item
+    except Exception:
+        pass
+
+    items = list(pool.values())
     matched: list[dict[str, Any]] = []
     seen: set[str] = set()
 
@@ -2600,9 +2670,18 @@ function selectGroupNone(groupKey) {
   render();
 }
 
+const CSRF_TOKEN = '__TERMTIME_CSRF_TOKEN__';
+
 async function api(path, body) {
   const opts = body !== undefined
-    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    ? {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Termtime-Token': CSRF_TOKEN,
+        },
+        body: JSON.stringify(body),
+      }
     : { method: 'GET' };
   const res = await fetch(path, opts);
   return await res.json();
@@ -2737,12 +2816,12 @@ function renderRow(groupKey, it, checkedSet) {
       ? '<span class="badge live">LIVE</span>'
       : '<span class="badge ready">READY</span>';
   const openBtn = it.isLive
-    ? `<button class="btn sm" onclick='openConversations([${JSON.stringify(it.id)}], true)' title="Open another terminal even though active">Reopen</button>`
-    : `<button class="btn sm primary" onclick='openConversations([${JSON.stringify(it.id)}], false)'>Open</button>`;
+    ? `<button class="btn sm" data-action="open-one" data-cid="${esc(it.id)}" data-force="1" title="Open another terminal even though active">Reopen</button>`
+    : `<button class="btn sm primary" data-action="open-one" data-cid="${esc(it.id)}" data-force="0">Open</button>`;
 
   return `
     <div class="row">
-      <input type="checkbox" ${isChecked ? 'checked' : ''} onchange='toggleCheck(${JSON.stringify(groupKey)}, ${JSON.stringify(it.id)}, this.checked)' />
+      <input type="checkbox" data-role="row-check" data-group="${esc(groupKey)}" data-cid="${esc(it.id)}" ${isChecked ? 'checked' : ''} />
       <div class="row-main">
         <div class="row-title">
           <span>${esc(it.title)}</span>
@@ -2759,6 +2838,67 @@ function renderRow(groupKey, it, checkedSet) {
     </div>
   `;
 }
+
+function renderRecentResultsOnly() {
+  const recent = (STATE && STATE.recent) || [];
+  const q = SEARCH_QUERY.trim().toLowerCase();
+  const filtered = q
+    ? recent.filter(it =>
+        it.title.toLowerCase().includes(q) ||
+        it.workspaceName.toLowerCase().includes(q) ||
+        it.id.toLowerCase().includes(q))
+    : recent;
+  const gKey = 'recent';
+  if (!CHECKED.has(gKey)) CHECKED.set(gKey, new Set());
+  const checked = CHECKED.get(gKey);
+  const checkedArr = filtered.filter(it => checked.has(it.id)).map(it => it.id);
+  const actionsEl = document.getElementById('recentActions');
+  const listEl = document.getElementById('recentList');
+  if (actionsEl) {
+    actionsEl.innerHTML = `
+      <button class="btn sm primary" ${checkedArr.length ? '' : 'disabled'} data-action="open-many" data-cids="${esc(JSON.stringify(checkedArr))}">
+        Open Selected (${checkedArr.length})
+      </button>
+      <button class="btn sm" ${checkedArr.length ? '' : 'disabled'} data-action="save-set" data-cids="${esc(JSON.stringify(checkedArr))}" data-default-name="custom">
+        Save Selected as Set
+      </button>
+      <button class="btn sm" data-action="clear-group" data-group="recent">Clear</button>
+    `;
+  }
+  if (listEl) {
+    listEl.innerHTML = filtered.length
+      ? filtered.map(it => renderRow(gKey, it, checked)).join('')
+      : '<div class="empty">No matching conversations.</div>';
+  }
+}
+
+document.getElementById('content').addEventListener('change', (ev) => {
+  const el = ev.target;
+  if (el && el.dataset && el.dataset.role === 'row-check') {
+    toggleCheck(el.dataset.group, el.dataset.cid, el.checked);
+  }
+});
+
+document.getElementById('content').addEventListener('click', (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-action]') : null;
+  if (!btn || btn.disabled) return;
+  const action = btn.dataset.action;
+  if (action === 'open-one') {
+    openConversations([btn.dataset.cid], btn.dataset.force === '1');
+  } else if (action === 'open-many') {
+    openConversations(JSON.parse(btn.dataset.cids || '[]'), false);
+  } else if (action === 'save-set') {
+    saveSetFromIds(JSON.parse(btn.dataset.cids || '[]'), btn.dataset.defaultName || '');
+  } else if (action === 'delete-set') {
+    deleteSet(btn.dataset.setName || '');
+  } else if (action === 'delete-session') {
+    deleteSession(btn.dataset.sessionId || '');
+  } else if (action === 'select-live-all') {
+    selectGroupAll('live', (STATE && STATE.live) || [], false);
+  } else if (action === 'clear-group') {
+    selectGroupNone(btn.dataset.group || 'recent');
+  }
+});
 
 function switchTab(tab) {
   ACTIVE_TAB = tab;
@@ -2784,6 +2924,8 @@ function render() {
       const checked = getChecked(gKey, s.items || []);
       const readyIds = (s.items || []).filter(it => !it.isLive && !it.isSelf).map(it => it.id);
       const checkedArr = (s.items || []).filter(it => checked.has(it.id)).map(it => it.id);
+      const allIds = (s.items || []).map(i => i.id);
+      const defaultSlug = (s.label || 'session').toLowerCase().replace(/[^a-z0-9]+/g, '-');
       return `
         <div class="card">
           <div class="card-head">
@@ -2796,16 +2938,16 @@ function render() {
               <div class="meta-line">Last active ${esc(fmtWhen(s.lastSeenAt))} &middot; Started ${esc(fmtWhen(s.startedAt))}</div>
             </div>
             <div class="card-actions">
-              <button class="btn sm emerald" ${readyIds.length ? '' : 'disabled'} onclick='openConversations(${JSON.stringify(readyIds)}, false)'>
+              <button class="btn sm emerald" ${readyIds.length ? '' : 'disabled'} data-action="open-many" data-cids="${esc(JSON.stringify(readyIds))}">
                 Reload All (${readyIds.length})
               </button>
-              <button class="btn sm primary" ${checkedArr.length ? '' : 'disabled'} onclick='openConversations(${JSON.stringify(checkedArr)}, false)'>
+              <button class="btn sm primary" ${checkedArr.length ? '' : 'disabled'} data-action="open-many" data-cids="${esc(JSON.stringify(checkedArr))}">
                 Load Selected (${checkedArr.length})
               </button>
-              <button class="btn sm" onclick='saveSetFromIds(${JSON.stringify((s.items || []).map(i => i.id))}, ${JSON.stringify(s.label.toLowerCase().replace(/[^a-z0-9]+/g, "-"))})'>
+              <button class="btn sm" data-action="save-set" data-cids="${esc(JSON.stringify(allIds))}" data-default-name="${esc(defaultSlug)}">
                 Save as Set
               </button>
-              ${!s.isCurrentCursor ? `<button class="btn sm danger" onclick='deleteSession(${JSON.stringify(s.id)})'>Remove</button>` : ''}
+              ${!s.isCurrentCursor ? `<button class="btn sm danger" data-action="delete-session" data-session-id="${esc(s.id)}">Remove</button>` : ''}
             </div>
           </div>
           ${(s.items || []).length
@@ -2823,7 +2965,7 @@ function render() {
     const topBar = `
       <div class="toolbar">
         <div class="meta-line">Named sets stay pinned across restarts so you can reload a project group in one click.</div>
-        <button class="btn sm primary" ${liveIds.length ? '' : 'disabled'} onclick='saveSetFromIds(${JSON.stringify(liveIds)}, "daily")'>
+        <button class="btn sm primary" ${liveIds.length ? '' : 'disabled'} data-action="save-set" data-cids="${esc(JSON.stringify(liveIds))}" data-default-name="daily">
           + Save Current Live (${liveIds.length}) as Set
         </button>
       </div>
@@ -2848,13 +2990,13 @@ function render() {
               <div class="meta-line">Updated ${esc(fmtWhen(st.updatedAt))}</div>
             </div>
             <div class="card-actions">
-              <button class="btn sm emerald" ${readyIds.length ? '' : 'disabled'} onclick='openConversations(${JSON.stringify(readyIds)}, false)'>
+              <button class="btn sm emerald" ${readyIds.length ? '' : 'disabled'} data-action="open-many" data-cids="${esc(JSON.stringify(readyIds))}">
                 Load All (${readyIds.length})
               </button>
-              <button class="btn sm primary" ${checkedArr.length ? '' : 'disabled'} onclick='openConversations(${JSON.stringify(checkedArr)}, false)'>
+              <button class="btn sm primary" ${checkedArr.length ? '' : 'disabled'} data-action="open-many" data-cids="${esc(JSON.stringify(checkedArr))}">
                 Load Selected (${checkedArr.length})
               </button>
-              <button class="btn sm danger" onclick='deleteSet(${JSON.stringify(st.name)})'>Delete</button>
+              <button class="btn sm danger" data-action="delete-set" data-set-name="${esc(st.name)}">Delete</button>
             </div>
           </div>
           ${(st.items || []).map(it => renderRow(gKey, it, checked)).join('')}
@@ -2869,6 +3011,7 @@ function render() {
     const gKey = 'live';
     const checked = getChecked(gKey, live);
     const checkedArr = live.filter(it => checked.has(it.id)).map(it => it.id);
+    const saveIds = checkedArr.length ? checkedArr : live.map(i => i.id);
     root.innerHTML = `
       <div class="card">
         <div class="card-head">
@@ -2880,8 +3023,8 @@ function render() {
             <div class="meta-line">Captured automatically. Save any subset as a named set for quick one-click reloads later.</div>
           </div>
           <div class="card-actions">
-            <button class="btn sm" onclick='selectGroupAll("live", STATE.live || [], false)'>Select All</button>
-            <button class="btn sm primary" ${live.length ? '' : 'disabled'} onclick='saveSetFromIds(${JSON.stringify(checkedArr.length ? checkedArr : live.map(i => i.id))}, "daily")'>
+            <button class="btn sm" data-action="select-live-all">Select All</button>
+            <button class="btn sm primary" ${live.length ? '' : 'disabled'} data-action="save-set" data-cids="${esc(JSON.stringify(saveIds))}" data-default-name="daily">
               Save ${checkedArr.length ? "Selected (" + checkedArr.length + ")" : "All"} as Set
             </button>
           </div>
@@ -2893,36 +3036,21 @@ function render() {
   }
 
   if (ACTIVE_TAB === 'recent') {
-    const recent = STATE.recent || [];
-    const q = SEARCH_QUERY.trim().toLowerCase();
-    const filtered = q
-      ? recent.filter(it =>
-          it.title.toLowerCase().includes(q) ||
-          it.workspaceName.toLowerCase().includes(q) ||
-          it.id.toLowerCase().includes(q))
-      : recent;
-    const gKey = 'recent';
-    if (!CHECKED.has(gKey)) CHECKED.set(gKey, new Set());
-    const checked = CHECKED.get(gKey);
-    const checkedArr = filtered.filter(it => checked.has(it.id)).map(it => it.id);
-
-    root.innerHTML = `
-      <div class="toolbar">
-        <input class="search-input" type="search" placeholder="Filter by title, workspace, or ID..." value="${esc(SEARCH_QUERY)}" oninput="SEARCH_QUERY=this.value; render();" />
-        <div class="save-bar">
-          <button class="btn sm primary" ${checkedArr.length ? '' : 'disabled'} onclick='openConversations(${JSON.stringify(checkedArr)}, false)'>
-            Open Selected (${checkedArr.length})
-          </button>
-          <button class="btn sm" ${checkedArr.length ? '' : 'disabled'} onclick='saveSetFromIds(${JSON.stringify(checkedArr)}, "custom")'>
-            Save Selected as Set
-          </button>
-          <button class="btn sm" onclick='selectGroupNone("recent")'>Clear</button>
+    if (!document.getElementById('recentSearch')) {
+      root.innerHTML = `
+        <div class="toolbar">
+          <input id="recentSearch" class="search-input" type="search" placeholder="Filter by title, workspace, or ID..." value="${esc(SEARCH_QUERY)}" />
+          <div id="recentActions" class="save-bar"></div>
         </div>
-      </div>
-      <div class="card">
-        ${filtered.length ? filtered.map(it => renderRow(gKey, it, checked)).join('') : '<div class="empty">No matching conversations.</div>'}
-      </div>
-    `;
+        <div id="recentList" class="card"></div>
+      `;
+      const inputEl = document.getElementById('recentSearch');
+      inputEl.addEventListener('input', () => {
+        SEARCH_QUERY = inputEl.value;
+        renderRecentResultsOnly();
+      });
+    }
+    renderRecentResultsOnly();
   }
 }
 
@@ -2965,9 +3093,34 @@ def check_existing_ui_server() -> str | None:
     return None
 
 
+def is_authorized_ui_post(
+    headers: dict[str, Any] | Any,
+    expected_token: str,
+    port: int,
+) -> bool:
+    """Reject cross-origin or unauthenticated POST mutations to the local launcher."""
+    if not expected_token:
+        return False
+    lower = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+    got_token = lower.get("x-termtime-token", "")
+    if not got_token or not secrets.compare_digest(got_token, expected_token):
+        return False
+    ctype = lower.get("content-type", "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return False
+    origin = lower.get("origin", "")
+    if origin:
+        allowed = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        if origin.rstrip("/") not in allowed:
+            return False
+    return True
+
+
 def serve_ui_blocking(port: int = 0, idle_timeout_min: int = 45) -> None:
     ensure_dirs()
     bind_port = find_free_port(port)
+    csrf_token = secrets.token_hex(16)
+    rendered_html = DASHBOARD_HTML.replace("__TERMTIME_CSRF_TOKEN__", csrf_token)
     last_hit = [time.monotonic()]
 
     class Handler(BaseHTTPRequestHandler):
@@ -2994,7 +3147,7 @@ def serve_ui_blocking(port: int = 0, idle_timeout_min: int = 45) -> None:
             last_hit[0] = time.monotonic()
             path = urllib.parse.urlparse(self.path).path
             if path in ("/", "/index.html"):
-                raw = DASHBOARD_HTML.encode("utf-8")
+                raw = rendered_html.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
@@ -3012,6 +3165,9 @@ def serve_ui_blocking(port: int = 0, idle_timeout_min: int = 45) -> None:
 
         def do_POST(self) -> None:
             last_hit[0] = time.monotonic()
+            if not is_authorized_ui_post(self.headers, csrf_token, bind_port):
+                self._send_json({"ok": False, "error": "forbidden"}, status=403)
+                return
             path = urllib.parse.urlparse(self.path).path
             try:
                 body = self._read_body()

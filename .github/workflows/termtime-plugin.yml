@@ -62,10 +62,28 @@ jobs:
           fi
           printf 'Testing remote marketplace source: %s\n' "$marketplace_source"
           claude plugin install termtime --marketplace "$marketplace_source" --scope project
+          claude plugin marketplace list --json > "$RUNNER_TEMP/termtime-marketplaces.json"
           claude plugin list --json > "$RUNNER_TEMP/termtime-installed.json"
           node - <<'JS'
           const fs = require('fs');
           const path = require('path');
+          const { execFileSync } = require('child_process');
+          const marketplaces = JSON.parse(
+            fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'termtime-marketplaces.json'), 'utf8')
+          );
+          const marketplace = marketplaces.find(m => m.name === 'early-prototype');
+          if (!marketplace || !marketplace.installLocation) {
+            throw new Error('Remote marketplace has no documented installLocation to verify');
+          }
+          const actualRevision = execFileSync(
+            'git',
+            ['-C', marketplace.installLocation, 'rev-parse', 'HEAD'],
+            { encoding: 'utf8' }
+          ).trim();
+          if (actualRevision !== process.env.MARKETPLACE_REVISION) {
+            throw new Error(`Remote marketplace revision mismatch: expected ${process.env.MARKETPLACE_REVISION}, got ${actualRevision}`);
+          }
+          console.log(`Verified remote marketplace revision: ${actualRevision}`);
           const installed = JSON.parse(
             fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'termtime-installed.json'), 'utf8')
           );

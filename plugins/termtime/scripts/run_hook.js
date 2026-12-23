@@ -45,13 +45,18 @@ function candidatePythons() {
 function run() {
   const input = readStdinSafe();
   const env = Object.assign({}, process.env, { PYTHONUTF8: '1' });
+  const deadline = Date.now() + 4500;
 
   for (const [cmd, prefix] of candidatePythons()) {
+    const remaining = deadline - Date.now();
+    if (remaining < 100) {
+      break;
+    }
     try {
       const res = spawnSync(cmd, [...prefix, HOOK_SCRIPT], {
         input,
         encoding: 'utf8',
-        timeout: 4500,
+        timeout: remaining,
         env,
         windowsHide: true,
       });

@@ -355,5 +355,281 @@ class ExtensionAndInstallerTests(unittest.TestCase):
             self.assertIn("reboot", help_res.stdout)
 
 
+class PrReviewRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name)
+        self.state_dir = self.t / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        for name, val in {
+            "STATE_DIR": self.state_dir,
+            "STATE_FILE": self.state_dir / "state.json",
+            "LOCK_FILE": self.state_dir / "state.lock",
+            "BRIDGE_DIR": self.state_dir / "bridge",
+            "WINDOWS_DIR": self.state_dir / "bridge" / "windows",
+            "REQUESTS_DIR": self.state_dir / "bridge" / "requests",
+            "RESPONSES_DIR": self.state_dir / "bridge" / "responses",
+            "SUMMARIES_DB": self.state_dir / "summaries.db",
+        }.items():
+            p = mock.patch.object(core, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(
+            core,
+            "detect_process_context",
+            return_value={
+                "agyPid": 0,
+                "shellPid": 0,
+                "cursorMainPid": 1111,
+                "cursorStartEpoch": 1797000000,
+                "cursorStartedAt": "2026-12-13T00:00:00Z",
+                "cursorSessionId": "cursor-1111-1797000000",
+                "liveAgyProcs": [],
+            },
+        )
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(core, "query_agy_cli_conversations", return_value={})
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(core, "query_conversation_service", return_value={})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _write_db(self, db_path: Path, rows: list[dict]):
+        import sqlite3
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute(
+                """CREATE TABLE conversation_summaries (
+                  conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT,
+                  step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT,
+                  status TEXT, agent_name TEXT, parent_conversation_id TEXT,
+                  nesting_depth INTEGER, not_fully_idle NUMERIC, killed NUMERIC,
+                  last_user_input_time TEXT)"""
+            )
+            for r in rows:
+                con.execute(
+                    """INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        r["id"], r.get("title", ""), r.get("preview", ""),
+                        r.get("steps", 1), r.get("mod", "2026-12-13 10:00:00+00:00"),
+                        json.dumps(r.get("ws", [])), r.get("status", "CASCADE_RUN_STATUS_IDLE"),
+                        r.get("agent", ""), r.get("parent", ""), r.get("depth", 0),
+                        0, 0, "2026-12-13 09:00:00+00:00",
+                    ),
+                )
+            con.commit()
+        finally:
+            con.close()
+
+    def test_file_lock_raises_on_timeout(self):
+        lock = self.state_dir / "held.lock"
+        lock.write_text("99999:0\n", encoding="utf-8")
+        with self.assertRaises(TimeoutError):
+            with core.FileLock(lock, timeout=0.05):
+                self.fail("Must not enter lock block after timeout")
+
+    def test_dead_agy_pid_with_surviving_shell_is_marked_idle(self):
+        self._write_db(core.SUMMARIES_DB, [{"id": TOP_A, "title": "Alpha"}])
+        state = core.default_state()
+        state["conversations"][TOP_A] = {
+            "id": TOP_A, "title": "Alpha", "status": "active",
+            "agyPid": 3001, "shellPid": 2001, "cwd": str(self.t),
+        }
+        core.ensure_dirs()
+        core.STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+        # Shell 2001 is alive in Cursor, but AGY process 3001 has exited
+        procs = {1111: (1, "Cursor.exe"), 2001: (1111, "pwsh.exe")}
+        with mock.patch.object(core, "snapshot_procs", return_value=procs), \
+             mock.patch.object(
+                 core,
+                 "read_bridge_windows",
+                 return_value=[{
+                     "windowId": "win-1", "pid": 1111, "workspaceFolders": [str(self.t)],
+                     "terminals": [{"name": "agy", "processId": 2001}],
+                 }],
+             ):
+            view = core.sync_state()
+        self.assertNotIn(TOP_A, {it["id"] for it in view["live"]})
+
+    def test_sync_preserves_hook_workspace_paths_during_db_enrichment(self):
+        main_dir = self.t / "main"
+        extra_dir = self.t / "extra"
+        main_dir.mkdir()
+        extra_dir.mkdir()
+        self._write_db(core.SUMMARIES_DB, [{"id": TOP_A, "title": "Alpha", "ws": [main_dir.as_uri()]}])
+        state = core.default_state()
+        state["conversations"][TOP_A] = {
+            "id": TOP_A, "title": "Alpha", "status": "idle",
+            "cwd": str(main_dir), "workspacePaths": [str(main_dir), str(extra_dir)],
+        }
+        core.ensure_dirs()
+        core.STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+        with mock.patch.object(core, "snapshot_procs", return_value={}):
+            core.sync_state()
+        saved = json.loads(core.STATE_FILE.read_text(encoding="utf-8"))
+        ws = saved["conversations"][TOP_A]["workspacePaths"]
+        self.assertEqual(len(ws), 2, ws)
+        self.assertIn(core.normalize_path(str(extra_dir)), ws)
+
+    def test_sync_clears_shrink_candidate_when_observation_empty(self):
+        self._write_db(core.SUMMARIES_DB, [{"id": TOP_A, "title": "Alpha"}])
+        state = core.default_state()
+        state["cursorSessions"]["cursor-1111-1797000000"] = {
+            "id": "cursor-1111-1797000000", "label": "X",
+            "savedOpenIds": [TOP_A, TOP_B], "liveOpenIds": [TOP_A],
+            "shrinkCandidateIds": [TOP_A], "shrinkSince": "2020-01-01T00:00:00Z",
+        }
+        core.ensure_dirs()
+        core.STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+        with mock.patch.object(core, "snapshot_procs", return_value={}):
+            core.sync_state()
+        saved = json.loads(core.STATE_FILE.read_text(encoding="utf-8"))
+        sess = saved["cursorSessions"]["cursor-1111-1797000000"]
+        self.assertNotIn("shrinkCandidateIds", sess)
+        self.assertNotIn("shrinkSince", sess)
+
+    def test_saved_set_hydrates_frozen_children_when_db_lacks_them(self):
+        state = core.default_state()
+        state["conversations"][TOP_A] = {"id": TOP_A, "title": "Alpha", "status": "idle"}
+        state["savedSets"]["snap"] = {
+            "name": "snap", "conversationIds": [TOP_A],
+            "children": {TOP_A: [{"id": "child-1", "agentName": "research", "nestingDepth": 1}]},
+            "createdAt": "2026-12-13T00:00:00Z", "updatedAt": "2026-12-13T00:00:00Z",
+        }
+        with mock.patch.object(core, "snapshot_procs", return_value={}):
+            view = core.build_view(state)
+        snap = next(s for s in view["savedSets"] if s["name"] == "snap")
+        self.assertEqual(len(snap["items"][0]["children"]), 1)
+        self.assertEqual(snap["items"][0]["children"][0]["agentName"], "research")
+
+    def test_resolve_conversation_tokens_finds_beyond_80_recent(self):
+        state = core.default_state()
+        oldest = "00000000-0000-4000-8000-000000000000"
+        state["conversations"][oldest] = {
+            "id": oldest, "title": "Ancient Conversation", "status": "idle",
+            "lastModifiedTime": "2025-01-01 00:00:00+00:00",
+        }
+        for i in range(1, 90):
+            cid = f"00000000-0000-4000-8000-{i:012d}"
+            state["conversations"][cid] = {
+                "id": cid, "title": f"Newer {i}", "status": "idle",
+                "lastModifiedTime": f"2026-12-13 00:{i // 60:02d}:{i % 60:02d}+00:00",
+            }
+        core.ensure_dirs()
+        core.STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+        with mock.patch.object(core, "snapshot_procs", return_value={}):
+            view = core.build_view(state)
+        matched = core.resolve_conversation_tokens(view, [oldest])
+        self.assertEqual([m["id"] for m in matched], [oldest])
+
+    def test_summaries_db_path_with_hash_opens_readonly(self):
+        hash_db = self.t / "dir#with#hash" / "summaries.db"
+        self._write_db(hash_db, [{"id": TOP_A, "title": "HashTitle"}])
+        with mock.patch.object(core, "SUMMARIES_DB", hash_db):
+            rows = core.query_summaries_db()
+        self.assertIn(TOP_A, rows)
+        self.assertEqual(rows[TOP_A]["dbTitle"], "HashTitle")
+
+    def test_norm_key_preserves_case_on_posix(self):
+        with mock.patch.object(core.os, "name", "posix"):
+            self.assertNotEqual(core.norm_key("/work/App"), core.norm_key("/work/app"))
+
+    def test_build_resume_command_posix_single_quotes_special_dirs(self):
+        special_dir = self.t / "extra$VAR"
+        special_dir.mkdir()
+        main_dir = self.t / "main"
+        main_dir.mkdir()
+        item = {
+            "id": TOP_A,
+            "cwd": str(main_dir),
+            "workspacePaths": [str(main_dir), str(special_dir)],
+        }
+        with mock.patch.object(core.os, "name", "posix"):
+            cmd = core.build_resume_command(item)
+        # POSIX shlex.quote wraps $VAR in single quotes, preventing expansion
+        self.assertIn(f"'{special_dir}'", cmd)
+
+    def test_session_hook_preserves_unicode_annotation_title(self):
+        import session_hook
+        agy_dir = self.t / "agy_uni"
+        ann_dir = agy_dir / "annotations"
+        ann_dir.mkdir(parents=True)
+        (ann_dir / f"{TOP_A}.pbtxt").write_text(
+            'title: "Caf\u00e9 \\"Note\\""\n', encoding="utf-8"
+        )
+        got = session_hook.read_annotation_title(TOP_A, agy_dir)
+        self.assertEqual(got, 'Café "Note"')
+
+    def test_ui_csrf_guard_and_safe_html_attributes(self):
+        # Validate CSRF helper directly
+        self.assertTrue(
+            core.is_authorized_ui_post(
+                headers={"X-Termtime-Token": "tok123", "Origin": "http://127.0.0.1:8080", "Content-Type": "application/json"},
+                expected_token="tok123",
+                port=8080,
+            )
+        )
+        self.assertFalse(
+            core.is_authorized_ui_post(
+                headers={"Origin": "http://127.0.0.1:8080", "Content-Type": "application/json"},
+                expected_token="tok123",
+                port=8080,
+            )
+        )
+        self.assertFalse(
+            core.is_authorized_ui_post(
+                headers={"X-Termtime-Token": "tok123", "Origin": "http://evil.example", "Content-Type": "application/json"},
+                expected_token="tok123",
+                port=8080,
+            )
+        )
+        self.assertFalse(
+            core.is_authorized_ui_post(
+                headers={"X-Termtime-Token": "tok123", "Content-Type": "text/plain"},
+                expected_token="tok123",
+                port=8080,
+            )
+        )
+        # Verify HTML does not embed raw unescaped JSON strings in single-quoted onclick
+        self.assertNotIn("onclick='deleteSet(${JSON.stringify", core.DASHBOARD_HTML)
+        self.assertIn("X-Termtime-Token", core.DASHBOARD_HTML)
+
+    def test_install_skip_plugin_and_relative_plugin_dir_resolve_absolute_shim(self):
+        installer = SCRIPTS / "install.py"
+        bin_dst = self.t / "bin_skip"
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(installer),
+                "--skip-plugin",
+                "--skip-cursor",
+                "--bin-dir",
+                str(bin_dst),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        shim = bin_dst / ("termtime.cmd" if os.name == "nt" else "termtime")
+        content = shim.read_text(encoding="utf-8")
+        self.assertIn(str((PLUGIN / "scripts" / "agy_sessions.py").resolve()), content)
+        # Verify shim propagates non-zero exit status cleanly
+        cmd = ["cmd", "/c", str(shim), "unknown-subcmd-xyz"] if os.name == "nt" else [str(shim), "unknown-subcmd-xyz"]
+        bad = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_extension_review_fixes_present(self):
+        ext_src = (PLUGIN / "cursor-extension" / "extension.js").read_text(encoding="utf-8")
+        self.assertIn("AGY_SESSIONS_STATE_DIR", ext_src)
+        self.assertIn("plugin_path.txt", ext_src)
+        self.assertIn("it.command", ext_src)
+
+
 if __name__ == "__main__":
     unittest.main()

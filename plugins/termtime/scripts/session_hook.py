@@ -21,6 +21,33 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 
+def _unescape_pbtxt_string(raw: str) -> str:
+    """Decode protobuf text-format string escapes while preserving literal UTF-8."""
+    simple = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
+
+    def _sub(match: re.Match[str]) -> str:
+        seq = match.group(1)
+        if seq in simple:
+            return simple[seq]
+        if seq.startswith(("x", "u", "U")):
+            try:
+                return chr(int(seq[1:], 16))
+            except ValueError:
+                return match.group(0)
+        if seq[0] in "01234567":
+            try:
+                return chr(int(seq, 8))
+            except ValueError:
+                return match.group(0)
+        return seq
+
+    return re.sub(
+        r'\\([nrt"\'\\]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{1,3})',
+        _sub,
+        raw,
+    )
+
+
 def read_annotation_title(cid: str, agy_data_dir: Path) -> str:
     ann_file = agy_data_dir / "annotations" / f"{cid}.pbtxt"
     if not ann_file.exists():
@@ -29,7 +56,7 @@ def read_annotation_title(cid: str, agy_data_dir: Path) -> str:
         text = ann_file.read_text(encoding="utf-8", errors="replace")
         m = re.search(r'title\s*:\s*"((?:\\.|[^"\\])*)"', text)
         if m:
-            return bytes(m.group(1), "utf-8").decode("unicode_escape", errors="replace").strip()
+            return _unescape_pbtxt_string(m.group(1)).strip()
     except Exception:
         pass
     return ""
@@ -44,7 +71,7 @@ def conversation_parent_id(cid: str, summaries_db: Path) -> str:
     try:
         if not summaries_db.exists():
             return ""
-        uri = f"file:{summaries_db.as_posix()}?mode=ro"
+        uri = f"{summaries_db.resolve().as_uri()}?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=2.0)
         try:
             cur = con.execute(
