@@ -127,6 +127,22 @@
         "muse",
         "claude-code"
       ]
+    },
+    {
+      "name": "termtime",
+      "source": "./plugins/termtime",
+      "description": "Track, snapshot, and reload parallel Antigravity CLI (agy) sessions inside Cursor integrated terminals with crash-recovery auto profiles, resumed-tab detection, and a local browser launcher.",
+      "version": "1.2.0",
+      "category": "productivity",
+      "keywords": [
+        "termtime",
+        "agy",
+        "antigravity",
+        "cursor",
+        "terminals",
+        "sessions",
+        "crash-recovery"
+      ]
     }
   ]
 }

@@ -1,0 +1,77 @@
+name: Termtime plugin checks
+
+on:
+  pull_request:
+    paths:
+      - 'plugins/termtime/**'
+      - '.claude-plugin/marketplace.json'
+      - '.github/workflows/termtime-plugin.yml'
+      - 'README.md'
+  push:
+    branches: [main]
+    paths:
+      - 'plugins/termtime/**'
+      - '.claude-plugin/marketplace.json'
+      - '.github/workflows/termtime-plugin.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run Termtime unit, portability, installer, and package tests
+        run: python -m unittest discover -s plugins/termtime/tests -v
+      - name: Check JS syntax for hook runner and Cursor extension
+        run: |
+          node --check plugins/termtime/scripts/run_hook.js
+          node --check plugins/termtime/cursor-extension/extension.js
+      - name: Validate marketplace and plugin manifests with Claude CLI
+        shell: bash
+        env:
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/termtime-claude-config
+          MARKETPLACE_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          MARKETPLACE_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          MARKETPLACE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+          ACCEPTANCE_EVENT: ${{ github.event_name }}
+          ACCEPTANCE_REF: ${{ github.ref }}
+        run: |
+          npm install -g @anthropic-ai/claude-code@latest
+          claude --version
+          claude plugin validate .
+          claude plugin validate plugins/termtime
+          marketplace_source="${MARKETPLACE_REPOSITORY}#${MARKETPLACE_REF}"
+          if [[ "$ACCEPTANCE_EVENT" == "push" && "$ACCEPTANCE_REF" == "refs/heads/main" ]]; then
+            marketplace_source="earlyprototype/early-prototype"
+          fi
+          printf 'Testing remote marketplace source: %s\n' "$marketplace_source"
+          claude plugin install termtime --marketplace "$marketplace_source" --scope project
+          claude plugin list --json > "$RUNNER_TEMP/termtime-installed.json"
+          node - <<'JS'
+          const fs = require('fs');
+          const path = require('path');
+          const installed = JSON.parse(
+            fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'termtime-installed.json'), 'utf8')
+          );
+          const plugin = installed.find(p => p.id === 'termtime@early-prototype' && p.scope === 'project');
+          if (!plugin || plugin.version !== '1.2.0' || !plugin.enabled || (plugin.errors || []).length) {
+            throw new Error('Native Claude project installation missing, disabled, wrong version, or has load errors');
+          }
+          console.log(JSON.stringify(plugin, null, 2));
+          JS

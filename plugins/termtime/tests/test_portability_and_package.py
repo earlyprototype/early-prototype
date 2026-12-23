@@ -1,0 +1,359 @@
+"""Portability, hook-runner, installer, and marketplace package tests for Termtime."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+PLUGIN = Path(__file__).resolve().parents[1]
+ROOT = PLUGIN.parents[1]
+SCRIPTS = PLUGIN / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import agy_sessions as core  # noqa: E402
+
+
+TOP_A = "aaaaaaaa-1111-4444-8888-000000000001"
+TOP_B = "bbbbbbbb-2222-4444-8888-000000000002"
+
+
+class MarketplacePackageTests(unittest.TestCase):
+    def test_marketplace_and_manifests_match(self):
+        catalog = json.loads(
+            (ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8")
+        )
+        entries = [e for e in catalog["plugins"] if e["name"] == "termtime"]
+        self.assertEqual(len(entries), 1, "marketplace.json must list termtime once")
+        entry = entries[0]
+        self.assertEqual((ROOT / entry["source"]).resolve(), PLUGIN.resolve())
+
+        claude_manifest = json.loads(
+            (PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )
+        agy_manifest = json.loads(
+            (PLUGIN / "plugin.json").read_text(encoding="utf-8")
+        )
+        for label, manifest in (("claude", claude_manifest), ("agy", agy_manifest)):
+            with self.subTest(manifest=label):
+                self.assertEqual(manifest["name"], "termtime")
+                self.assertEqual(manifest["version"], entry["version"])
+                self.assertEqual(manifest.get("license"), "MIT")
+
+        self.assertTrue((PLUGIN / "LICENSE").is_file())
+        self.assertTrue((PLUGIN / "README.md").is_file())
+
+    def test_root_and_plugin_readmes_document_termtime(self):
+        root_readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        plugin_readme = (PLUGIN / "README.md").read_text(encoding="utf-8")
+        self.assertIn("termtime", root_readme)
+        self.assertIn("/termtime", plugin_readme)
+        self.assertIn("install.py", plugin_readme)
+
+    def test_skill_frontmatter_is_valid(self):
+        skill = PLUGIN / "skills" / "termtime" / "SKILL.md"
+        self.assertTrue(skill.is_file())
+        text = skill.read_text(encoding="utf-8")
+        start, meta, _ = text.split("---\n", 2)
+        self.assertEqual(start, "")
+        self.assertIn("name: termtime", meta.splitlines())
+        self.assertRegex(meta, r"(?m)^description:\s*\S")
+
+    def test_no_machine_specific_paths_or_personal_handles_shipped(self):
+        forbidden = [
+            re.compile(r"C:\\\\?Users\\\\?", re.IGNORECASE),
+            re.compile(r"/Users/[A-Za-z0-9_.-]+/"),
+            re.compile(r"fctho", re.IGNORECASE),
+            re.compile(r"Python311", re.IGNORECASE),
+            re.compile(r'"publisher"\s*:\s*"thom"', re.IGNORECASE),
+        ]
+        skip_dirs = {"tests", "__pycache__"}
+        for path in PLUGIN.rglob("*"):
+            if not path.is_file():
+                continue
+            if any(part in skip_dirs for part in path.relative_to(PLUGIN).parts):
+                continue
+            if path.suffix.lower() in {".vsix", ".pyc", ".png", ".jpg"}:
+                continue
+            content = path.read_text(encoding="utf-8", errors="replace")
+            for pat in forbidden:
+                self.assertIsNone(
+                    pat.search(content),
+                    f"Forbidden pattern {pat.pattern!r} found in {path.relative_to(PLUGIN)}",
+                )
+
+    def test_no_unconditional_wintypes_import(self):
+        tree = ast.parse((SCRIPTS / "agy_sessions.py").read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(
+                        alias.name.startswith("ctypes.wintypes"),
+                        "ctypes.wintypes must only be imported under os.name == 'nt'",
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                self.assertFalse(
+                    mod.startswith("ctypes.wintypes"),
+                    "ctypes.wintypes must only be imported under os.name == 'nt'",
+                )
+
+
+class PosixPortabilityTests(unittest.TestCase):
+    def test_parse_ps_procs_output_linux_and_macos(self):
+        sample = "\n".join([
+            "   1     0 /sbin/launchd",
+            " 420     1 /Applications/Cursor.app/Contents/MacOS/Cursor",
+            " 510   420 /Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper",
+            " 600   510 -zsh",
+            " 700   600 agy",
+        ])
+        procs = core.parse_ps_procs_output(sample)
+        self.assertEqual(procs[420], (1, "Cursor"))
+        self.assertEqual(procs[600], (510, "zsh"))
+        self.assertEqual(procs[700], (600, "agy"))
+
+    def test_parse_ps_lstart(self):
+        epoch = core.parse_ps_lstart("Wed Dec 23 17:45:10 2026")
+        self.assertGreater(epoch, 1_700_000_000)
+        self.assertEqual(core.parse_ps_lstart("not-a-date"), 0)
+
+    def test_detect_process_context_posix_cursor_ancestry(self):
+        procs = {
+            1: (0, "launchd"),
+            420: (1, "Cursor"),
+            510: (420, "Cursor"),
+            600: (510, "zsh"),
+            700: (600, "agy"),
+            800: (700, "python3"),
+        }
+        with mock.patch.object(core, "get_process_start_epoch", return_value=1798046000):
+            ctx = core.detect_process_context(start_pid=800, procs=procs)
+        self.assertEqual(ctx["agyPid"], 700)
+        self.assertEqual(ctx["shellPid"], 600)
+        self.assertEqual(ctx["cursorMainPid"], 420)
+        self.assertEqual(ctx["cursorSessionId"], "cursor-420-1798046000")
+        self.assertEqual(len(ctx["liveAgyProcs"]), 1)
+        self.assertEqual(ctx["liveAgyProcs"][0]["agyPid"], 700)
+
+    def test_discover_resumed_agy_procs_posix_cursor(self):
+        procs = {
+            1: (0, "systemd"),
+            420: (1, "cursor"),
+            600: (420, "bash"),
+            700: (600, "agy"),
+        }
+        with mock.patch.object(
+            core,
+            "read_process_cmdline",
+            return_value=f"/usr/local/bin/agy --resume {TOP_A}",
+        ):
+            found = core.discover_resumed_agy_procs(procs)
+        self.assertIn(TOP_A, found)
+        self.assertEqual(found[TOP_A]["agyPid"], 700)
+        self.assertEqual(found[TOP_A]["shellPid"], 600)
+        self.assertEqual(found[TOP_A]["cursorMainPid"], 420)
+
+
+class PortableHookRunnerTests(unittest.TestCase):
+    def test_hooks_json_uses_portable_node_runner(self):
+        hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
+        spec = hooks["termtime-tracker"]
+        for event in ("SessionStart", "Stop"):
+            handlers = spec[event]
+            self.assertEqual(len(handlers), 1)
+            self.assertEqual(handlers[0]["command"], "node ./scripts/run_hook.js")
+
+    def test_run_hook_js_fail_open_and_strict_protojson(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        runner = SCRIPTS / "run_hook.js"
+        self.assertTrue(runner.is_file())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["AGY_SESSIONS_STATE_DIR"] = str(Path(tmp) / "state")
+            env["ANTIGRAVITY_APP_DATA_DIR"] = str(Path(tmp) / "agy")
+
+            # 1. Valid payload
+            payload = json.dumps({
+                "conversationId": TOP_A,
+                "cwd": tmp,
+                "workspacePaths": [tmp],
+                "modelName": "test-model",
+            })
+            proc = subprocess.run(
+                [node, str(runner)],
+                input=payload,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                cwd=str(PLUGIN),
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout.strip()), {})
+            state_file = Path(tmp) / "state" / "state.json"
+            self.assertTrue(state_file.exists())
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertIn(TOP_A, state["conversations"])
+
+            # 2. Malformed stdin still fails open with {}
+            proc_bad = subprocess.run(
+                [node, str(runner)],
+                input="{not-json",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                cwd=str(PLUGIN),
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(proc_bad.returncode, 0)
+            self.assertEqual(json.loads(proc_bad.stdout.strip()), {})
+
+            # 3. Missing python still fails open with {}
+            env_bad_py = dict(env)
+            env_bad_py["TERMTIME_PYTHON"] = str(Path(tmp) / "no-such-python")
+            env_bad_py["PATH"] = ""
+            proc_nopy = subprocess.run(
+                [node, str(runner)],
+                input="{}",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                cwd=str(PLUGIN),
+                env=env_bad_py,
+                timeout=15,
+            )
+            self.assertEqual(proc_nopy.returncode, 0)
+            self.assertEqual(json.loads(proc_nopy.stdout.strip()), {})
+
+
+class ExtensionAndInstallerTests(unittest.TestCase):
+    def test_extension_manifest_and_vsix_build(self):
+        ext_dir = PLUGIN / "cursor-extension"
+        pkg = json.loads((ext_dir / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(pkg["publisher"], "earlyprototype")
+        self.assertEqual(pkg["version"], "1.2.0")
+        self.assertEqual(pkg.get("license"), "MIT")
+
+        node = shutil.which("node")
+        if node:
+            chk = subprocess.run(
+                [node, "--check", str(ext_dir / "extension.js")],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_vsix = Path(tmp) / "test.vsix"
+            res = subprocess.run(
+                [sys.executable, str(ext_dir / "build_vsix.py"), "--out", str(out_vsix)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(out_vsix.is_file())
+            with zipfile.ZipFile(out_vsix, "r") as zf:
+                names = set(zf.namelist())
+            self.assertTrue(
+                {
+                    "[Content_Types].xml",
+                    "extension.vsixmanifest",
+                    "extension/package.json",
+                    "extension/extension.js",
+                    "extension/README.md",
+                }
+                <= names,
+                names,
+            )
+
+    def test_installer_dry_run_and_isolated_install(self):
+        installer = SCRIPTS / "install.py"
+        self.assertTrue(installer.is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dst = Path(tmp) / "plugins" / "termtime"
+            bin_dst = Path(tmp) / "bin"
+
+            dry = subprocess.run(
+                [
+                    sys.executable,
+                    str(installer),
+                    "--dry-run",
+                    "--plugin-dir",
+                    str(plugin_dst),
+                    "--bin-dir",
+                    str(bin_dst),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertFalse(plugin_dst.exists())
+            self.assertFalse(bin_dst.exists())
+
+            real = subprocess.run(
+                [
+                    sys.executable,
+                    str(installer),
+                    "--skip-cursor",
+                    "--plugin-dir",
+                    str(plugin_dst),
+                    "--bin-dir",
+                    str(bin_dst),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(real.returncode, 0, real.stderr)
+            self.assertTrue((plugin_dst / "plugin.json").is_file())
+            self.assertTrue((plugin_dst / "hooks.json").is_file())
+            self.assertTrue((plugin_dst / "scripts" / "agy_sessions.py").is_file())
+            self.assertTrue((plugin_dst / "scripts" / "run_hook.js").is_file())
+            self.assertFalse((plugin_dst / "tests").exists())
+
+            shim_name = "termtime.cmd" if os.name == "nt" else "termtime"
+            alias_name = "agy-sessions.cmd" if os.name == "nt" else "agy-sessions"
+            self.assertTrue((bin_dst / shim_name).is_file())
+            self.assertTrue((bin_dst / alias_name).is_file())
+
+            # Smoke test the generated shim directly
+            cmd = (
+                ["cmd", "/c", str(bin_dst / shim_name), "--help"]
+                if os.name == "nt"
+                else [str(bin_dst / shim_name), "--help"]
+            )
+            help_res = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(help_res.returncode, 0, help_res.stderr)
+            self.assertIn("reboot", help_res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

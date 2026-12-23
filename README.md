@@ -1,8 +1,8 @@
 # early-prototype
 
-A personal **plugin marketplace** for Claude Code and Codex. Each plugin's guide lists its host requirements.
+A personal **plugin marketplace** for Claude Code, Codex, and Antigravity CLI. Each plugin's guide lists its host requirements.
 
-Ships nine plugins:
+Ships ten plugins:
 
 - **`early-prototype`** — the **timeteam** suite: Product/PM/Worker session lifecycle as installable skills, hooks, and an agent.
 - **`peer-board`** — agent-to-agent coordination over GitHub Discussions, so parallel Claude Code sessions on one repo stop duplicating each other's work.
@@ -14,6 +14,7 @@ Ships nine plugins:
 
 - **`kanbanger`** — Claude Code MCP plugin for per-project markdown kanban boards and a REVIEW completion gate; [manual MCP setup for Cursor and Codex](plugins/kanbanger/README.md#manual-mcp-setup) is documented separately.
 - **`prior`**: Claude Code MCP plugin for read-only local session history across Cursor, Codex, Antigravity, and Muse Code. Its [manual MCP setup for Antigravity, Cursor, and Codex](plugins/prior/README.md#manual-mcp-setup) is documented separately.
+- **`termtime`**: track, snapshot, and reload parallel Antigravity CLI (`agy`) sessions inside Cursor integrated terminals with crash-recovery auto profiles, a Cursor bridge extension, and a local browser launcher. See the [Termtime guide](plugins/termtime/README.md).
 
 ## What it gives you (in 30 seconds)
 
@@ -52,6 +53,7 @@ other plugins:
 /plugin install drdoc@early-prototype
 /plugin install kanbanger@early-prototype
 /plugin install prior@early-prototype
+/plugin install termtime@early-prototype
 ```
 
 For Graphtime in Codex, run `codex plugin marketplace add earlyprototype/early-prototype`
@@ -79,6 +81,7 @@ After installation, use these commands to run the skills.
 - `/baton:baton` — create a reviewed session handover; see the [Baton installation notes](plugins/baton/README.md#install) for the short personal `/baton` command
 - `/drdoc` starts a documentation upkeep session. If another command uses that name, run `/drdoc:drdoc` to select the installed plugin. See the [DrDoc guide](plugins/drdoc/README.md#install-and-use).
 - `$graphtime:graphtime` — enable, inspect or disable project context in Codex CLI
+- `/termtime` — inspect, snapshot, reboot, or reload parallel Antigravity CLI sessions inside Cursor integrated terminals. See the [Termtime guide](plugins/termtime/README.md) for one-command Cursor bridge and CLI shim setup (`scripts/install.py`).
 
 ## What's inside
 
@@ -109,10 +112,16 @@ early-prototype/                      # marketplace repository
     ├── kanbanger/
     │   ├── .claude-plugin/plugin.json # Claude Code MCP server launch
     │   └── README.md               # first use and manual host setup
-    └── prior/
-        ├── .claude-plugin/plugin.json # Claude Code MCP server launch
-        ├── mcp_config.json         # Antigravity manual MCP entry
-        └── README.md               # first use and manual host setup
+    ├── prior/
+    │   ├── .claude-plugin/plugin.json # Claude Code MCP server launch
+    │   ├── mcp_config.json         # Antigravity manual MCP entry
+    │   └── README.md               # first use and manual host setup
+    └── termtime/
+        ├── plugin.json             # native Antigravity plugin manifest
+        ├── hooks.json              # portable SessionStart / Stop hook
+        ├── skills/termtime/        # /termtime workflow instructions
+        ├── scripts/                # cross-platform engine, hook runner, installer
+        └── cursor-extension/       # zero-dependency Cursor terminal bridge
 ```
 
 ### peer-board in one paragraph
@@ -156,6 +165,9 @@ A question worth answering in writing lands as a dated markdown note, not a chat
 **peer-board**
 - **GitHub MCP server** — agents reach the board through `actions_run_trigger` and `get_file_contents`.
 - **GitHub Discussions enabled** on each repo, with `Agent Board` and `PR Board` categories. No PAT or secrets needed.
+
+**termtime**
+- **Antigravity CLI (`agy`)**, **Cursor**, **Python 3.10+** (stdlib only), and **Node.js** on `PATH` for the portable hook runner. Run `python plugins/termtime/scripts/install.py` to install the native AGY plugin, Cursor bridge extension, and CLI shims; see the [Termtime guide](plugins/termtime/README.md#requirements).
 
 ## Notes
 
