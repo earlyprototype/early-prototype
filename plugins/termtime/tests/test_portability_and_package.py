@@ -291,6 +291,8 @@ class ExtensionAndInstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             plugin_dst = Path(tmp) / "plugins" / "termtime"
             bin_dst = Path(tmp) / "bin"
+            iso_env = dict(os.environ)
+            iso_env["AGY_SESSIONS_STATE_DIR"] = str(Path(tmp) / "state")
 
             dry = subprocess.run(
                 [
@@ -305,6 +307,7 @@ class ExtensionAndInstallerTests(unittest.TestCase):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                env=iso_env,
                 timeout=15,
             )
             self.assertEqual(dry.returncode, 0, dry.stderr)
@@ -324,9 +327,11 @@ class ExtensionAndInstallerTests(unittest.TestCase):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                env=iso_env,
                 timeout=20,
             )
             self.assertEqual(real.returncode, 0, real.stderr)
+            self.assertTrue((Path(tmp) / "state" / "plugin_path.txt").is_file())
             self.assertTrue((plugin_dst / "plugin.json").is_file())
             self.assertTrue((plugin_dst / "hooks.json").is_file())
             self.assertTrue((plugin_dst / "scripts" / "agy_sessions.py").is_file())
@@ -601,6 +606,12 @@ class PrReviewRegressionTests(unittest.TestCase):
     def test_install_skip_plugin_and_relative_plugin_dir_resolve_absolute_shim(self):
         installer = SCRIPTS / "install.py"
         bin_dst = self.t / "bin_skip"
+        fake_home = self.t / "fake_home"
+        fake_home.mkdir()
+        iso_env = dict(os.environ)
+        iso_env["AGY_SESSIONS_STATE_DIR"] = str(self.t / "iso_state")
+        iso_env["HOME"] = str(fake_home)
+        iso_env["USERPROFILE"] = str(fake_home)
         res = subprocess.run(
             [
                 sys.executable,
@@ -613,6 +624,7 @@ class PrReviewRegressionTests(unittest.TestCase):
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            env=iso_env,
             timeout=15,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -621,7 +633,7 @@ class PrReviewRegressionTests(unittest.TestCase):
         self.assertIn(str((PLUGIN / "scripts" / "agy_sessions.py").resolve()), content)
         # Verify shim propagates non-zero exit status cleanly
         cmd = ["cmd", "/c", str(shim), "unknown-subcmd-xyz"] if os.name == "nt" else [str(shim), "unknown-subcmd-xyz"]
-        bad = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        bad = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=iso_env, timeout=15)
         self.assertNotEqual(bad.returncode, 0)
 
     def test_extension_review_fixes_present(self):
@@ -629,6 +641,33 @@ class PrReviewRegressionTests(unittest.TestCase):
         self.assertIn("AGY_SESSIONS_STATE_DIR", ext_src)
         self.assertIn("plugin_path.txt", ext_src)
         self.assertIn("it.command", ext_src)
+        self.assertIn("allowNonZeroJson", ext_src)
+
+    def test_file_lock_releases_fd_and_file_when_write_fails(self):
+        lock = self.state_dir / "writefail.lock"
+        with mock.patch.object(core.os, "write", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                with core.FileLock(lock, timeout=0.1):
+                    pass
+        self.assertFalse(lock.exists(), "Lock file must be removed when os.write fails")
+
+    def test_dashboard_api_checks_http_status_and_install_pointer_errors(self):
+        self.assertIn("if (!res.ok", core.DASHBOARD_HTML)
+        import install as inst
+        bad_state = self.t / "bad_state"
+        # Make plugin_path.txt a directory so write_text fails with OSError
+        (bad_state / "plugin_path.txt").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"AGY_SESSIONS_STATE_DIR": str(bad_state)}):
+            self.assertFalse(inst.record_plugin_pointer(PLUGIN, dry_run=False))
+        # Verify POSIX shim quotes paths containing $ characters safely
+        dollar_plugin = self.t / "dir$var"
+        (dollar_plugin / "scripts").mkdir(parents=True)
+        (dollar_plugin / "scripts" / "agy_sessions.py").write_text("", encoding="utf-8")
+        posix_bin = self.t / "posix_bin"
+        with mock.patch.object(inst.os, "name", "posix"):
+            inst.install_shims(dollar_plugin, posix_bin, dry_run=False)
+        shim_text = (posix_bin / "termtime").read_text(encoding="utf-8")
+        self.assertIn("SCRIPT='", shim_text)
 
 
 if __name__ == "__main__":

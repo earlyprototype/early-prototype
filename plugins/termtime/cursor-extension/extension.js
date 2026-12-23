@@ -100,7 +100,7 @@ function withTimeout(promise, ms, fallback) {
   ]);
 }
 
-function runCli(args, timeoutMs = 20000) {
+function runCli(args, timeoutMs = 20000, opts = {}) {
   return new Promise((resolve, reject) => {
     const py = resolvePythonCmd();
     const scriptPath = resolveScriptPath();
@@ -116,6 +116,15 @@ function runCli(args, timeoutMs = 20000) {
       },
       (err, stdout, stderr) => {
         if (err) {
+          if (opts.allowNonZeroJson && stdout && stdout.trim().startsWith('{')) {
+            try {
+              JSON.parse(stdout);
+              resolve({ stdout, stderr: stderr || '', err });
+              return;
+            } catch (_) {
+              // fall through and reject
+            }
+          }
           reject(new Error((stderr || stdout || err.message || 'CLI failed').trim()));
           return;
         }
@@ -676,7 +685,7 @@ function activate(context) {
 
   async function cmdReloadAutoLatest() {
     try {
-      const { stdout } = await runCli(['reboot', '--json'], 60000);
+      const { stdout } = await runCli(['reboot', '--json'], 60000, { allowNonZeroJson: true });
       const res = JSON.parse(stdout);
       const opened = (res.opened || []).length;
       const skipped = (res.skipped || []).length;

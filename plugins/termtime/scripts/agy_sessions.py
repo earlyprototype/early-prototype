@@ -697,7 +697,19 @@ class FileLock:
                 self.fd = os.open(
                     str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY
                 )
-                os.write(self.fd, f"{os.getpid()}:{time.time()}\n".encode("ascii"))
+                try:
+                    os.write(self.fd, f"{os.getpid()}:{time.time()}\n".encode("ascii"))
+                except OSError:
+                    try:
+                        os.close(self.fd)
+                    except OSError:
+                        pass
+                    self.fd = None
+                    try:
+                        self.lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
                 return self
             except FileExistsError:
                 # Clear stale lock older than 12s
@@ -2684,7 +2696,12 @@ async function api(path, body) {
       }
     : { method: 'GET' };
   const res = await fetch(path, opts);
-  return await res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    const msg = (data.errors && data.errors.join(' | ')) || data.error || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data;
 }
 
 async function refreshState(silent = false) {
@@ -2766,38 +2783,54 @@ async function openConversations(cids, force = false) {
 }
 
 async function takeSnapshot() {
-  const res = await api('/api/snapshot', {});
-  STATE = res.state || STATE;
-  updateHeader();
-  render();
-  showToast('Captured current live AGY sessions into this Cursor session.', 'ok');
+  try {
+    const res = await api('/api/snapshot', {});
+    STATE = res.state || STATE;
+    updateHeader();
+    render();
+    showToast('Captured current live AGY sessions into this Cursor session.', 'ok');
+  } catch (err) {
+    showToast('Snapshot failed: ' + err.message, 'err');
+  }
 }
 
 async function saveSetFromIds(cids, defaultName = '') {
   const name = prompt('Save these sessions as a named set:', defaultName);
   if (!name || !name.trim()) return;
-  const res = await api('/api/sets/save', { name: name.trim(), conversationIds: cids });
-  STATE = res.state || STATE;
-  updateHeader();
-  render();
-  showToast(`Saved set "${name.trim()}" (${cids.length} sessions).`, 'ok');
+  try {
+    const res = await api('/api/sets/save', { name: name.trim(), conversationIds: cids });
+    STATE = res.state || STATE;
+    updateHeader();
+    render();
+    showToast(`Saved set "${name.trim()}" (${cids.length} sessions).`, 'ok');
+  } catch (err) {
+    showToast('Save failed: ' + err.message, 'err');
+  }
 }
 
 async function deleteSet(name) {
   if (!confirm(`Delete saved set "${name}"?`)) return;
-  const res = await api('/api/sets/delete', { name });
-  STATE = res.state || STATE;
-  updateHeader();
-  render();
-  showToast(`Deleted set "${name}".`, 'info');
+  try {
+    const res = await api('/api/sets/delete', { name });
+    STATE = res.state || STATE;
+    updateHeader();
+    render();
+    showToast(`Deleted set "${name}".`, 'info');
+  } catch (err) {
+    showToast('Delete failed: ' + err.message, 'err');
+  }
 }
 
 async function deleteSession(sessionId) {
   if (!confirm('Remove this recorded Cursor session from history?')) return;
-  const res = await api('/api/sessions/delete', { sessionId });
-  STATE = res.state || STATE;
-  updateHeader();
-  render();
+  try {
+    const res = await api('/api/sessions/delete', { sessionId });
+    STATE = res.state || STATE;
+    updateHeader();
+    render();
+  } catch (err) {
+    showToast('Delete failed: ' + err.message, 'err');
+  }
 }
 
 function fmtWhen(iso) {

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -89,17 +90,19 @@ def resolve_effective_plugin_dir(
     return default_dir
 
 
-def record_plugin_pointer(plugin_dir: Path, dry_run: bool) -> None:
+def record_plugin_pointer(plugin_dir: Path, dry_run: bool) -> bool:
     script_path = (plugin_dir / "scripts" / "agy_sessions.py").resolve()
     pointer_file = default_state_dir() / "plugin_path.txt"
     if dry_run:
         print(f"[dry-run] Would write script pointer {pointer_file} -> {script_path}")
-        return
+        return True
     try:
         pointer_file.parent.mkdir(parents=True, exist_ok=True)
         pointer_file.write_text(str(script_path) + "\n", encoding="utf-8")
-    except OSError:
-        pass
+        return True
+    except OSError as exc:
+        print(f"[pointer] Failed to write {pointer_file}: {exc}", file=sys.stderr)
+        return False
 
 
 def install_plugin_files(target_dir: Path, dry_run: bool) -> None:
@@ -206,7 +209,7 @@ def install_shims(plugin_dir: Path, bin_dir: Path, dry_run: bool) -> None:
             "#!/usr/bin/env sh\n"
             "set -eu\n"
             "export PYTHONUTF8=1\n"
-            f'SCRIPT="{script_path}"\n'
+            f"SCRIPT={shlex.quote(str(script_path))}\n"
             'if [ -n "${TERMTIME_PYTHON:-}" ]; then\n'
             '  exec "$TERMTIME_PYTHON" "$SCRIPT" "$@"\n'
             "elif command -v python3 >/dev/null 2>&1; then\n"
@@ -242,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     ok = True
     if not args.skip_plugin:
         install_plugin_files(plugin_dir, dry_run=args.dry_run)
-    record_plugin_pointer(plugin_dir, dry_run=args.dry_run)
+    ok = record_plugin_pointer(plugin_dir, dry_run=args.dry_run) and ok
     if not args.skip_cursor:
         ok = install_cursor_extension(plugin_dir, dry_run=args.dry_run) and ok
     if not args.skip_shim:
